@@ -538,7 +538,8 @@ void TextContext::mtp_forward_stem(const Tensor& ids, const Tensor& hidden,
                                        {width, T});
                         ops::detail::v100_qpn_q48_project_k_shard(
                             static_cast<const __nv_bfloat16*>(source_plane.data),
-                            *mtp_fc::weight_for_rank(static_cast<std::int32_t>(rank)), partial.data,
+                            *mtp_fc::weight_for_rank(static_cast<std::int32_t>(rank)),
+                            static_cast<float*>(partial.data),
                             width, k_slice, k_slice * static_cast<std::int32_t>(rank), k_full, T,
                             ctx_.stream);
                         exchange.publish(rank, exchange_slot,
