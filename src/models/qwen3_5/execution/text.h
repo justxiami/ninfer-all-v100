@@ -426,6 +426,9 @@ private:
     // `ah`, where given, takes the attention's input; a divided attention normalizes on each rank.
     void mtp_forward_stem(const Tensor& ids, const Tensor& hidden, const Tensor* input_embeddings,
                           Tensor& x, Tensor* ah);
+    // NINFER_MTP_FC_PARALLEL: the stem projected on every rank, so the divided layer must not ship
+    // its output between them (execution/mtp_parallel_fc.h). Set by the stem, cleared by the layer.
+    bool mtp_stem_local_ = false;
     void mtp_forward_tail(Tensor& x, const Tensor& ah, const Tensor& positions,
                           const Tensor& rope_positions,
                           ops::CausalAttentionExecutionEnvelope envelope, Tensor& mtp_hidden);

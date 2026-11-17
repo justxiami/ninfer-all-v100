@@ -5,6 +5,7 @@
 #include "models/qwen3_5/execution/linear.h"
 #include "models/qwen3_5/execution/ffn.h"
 #include "models/qwen3_5/execution/mtp.h"
+#include "models/qwen3_5/execution/mtp_parallel_fc.h"
 #include "models/qwen3_5/execution/workspace.h"
 
 #include "core/nvtx.h"
@@ -408,8 +409,80 @@ void TextContext::mtp_forward_stem(const Tensor& ids, const Tensor& hidden,
     Tensor fc_in = roots.packed_input;
     ops::mtp_pack_fc_input(e, h, fc_in, s);
 
-    x = roots.residual;
-    project(fc_in, mtp_->input_projection, x, work_, s);
+    x             = roots.residual;
+    mtp_stem_local_ = false;
+    // NINFER_MTP_FC_PARALLEL: rank 0 keeps the half of the stem that needs the token embedding
+    // table and broadcasts the packed input; every rank then runs the fc GEMM with its own copy of
+    // the weight, so the three peers' GEMMs overlap the broadcast instead of waiting behind rank
+    // 0's (see execution/mtp_parallel_fc.h for the measurement and why it is bit-identical).
+    // The broadcast is issued BEFORE this rank's own GEMM: done after it, the peers would still
+    // wait for the whole 186 us and the change would be worth nothing.
+    if (mtp_fc::requested() && input_embeddings == nullptr && T > 0 && T <= mtp_fc::kMaxColumns &&
+        stage_runtime_ != nullptr && stage_runtime_->tensor_parallel.has_value()) {
+        StageRuntime& runtime    = *stage_runtime_;
+        auto& tp                 = *runtime.tensor_parallel;
+        const std::size_t ranks  = runtime.forward.size() + 1;
+        const std::int32_t width = dimension(config_.hidden_size);
+        if (ranks >= 2 && ranks <= mtp_fc::kRanks && tp.shares.size() == ranks &&
+            mtp_->rank_attention.size() == ranks) {
+            if (!mtp_fc::published) {
+                // The replication allocates and copies through the host, which a stream capture
+                // forbids (the decode round is captured once per shape and replayed). Publish on
+                // the first call that is not being captured; until then this is today's path.
+                cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+                CUDA_CHECK(cudaStreamIsCapturing(s, &capture));
+                if (capture == cudaStreamCaptureStatusNone) {
+                    (void)mtp_fc::publish(mtp_->input_projection.weight, ctx_.device_ids(),
+                                          width);
+                }
+            }
+            const std::size_t send_bytes =
+                static_cast<std::size_t>(2) * static_cast<std::size_t>(width) *
+                static_cast<std::size_t>(T) * sizeof(std::uint16_t);
+            if (mtp_fc::active() && mtp_fc::active_ranks() == static_cast<std::int32_t>(ranks) &&
+                send_bytes <= runtime.forward.front().slot_bytes()) {
+                const std::uint32_t slot = runtime.next_slot;
+                runtime.next_slot =
+                    (slot + 1U) % static_cast<std::uint32_t>(runtime.forward.front().slots());
+                for (std::size_t rank = 1; rank < ranks; ++rank) {
+                    runtime.forward[rank - 1].send(fc_in.data, send_bytes, slot, s);
+                }
+                bool targets_ready = true;
+                for (std::size_t rank = 0; rank < ranks; ++rank) {
+                    if (mtp_fc::stem_output(static_cast<std::int32_t>(rank), width, T).data ==
+                        nullptr) {
+                        targets_ready = false;
+                    }
+                }
+                for (std::size_t rank = 0; rank < ranks && targets_ready; ++rank) {
+                    std::optional<ScopedDeviceRank> device_guard;
+                    std::optional<ScopedArenaRank> arena_guard;
+                    if (rank != 0) {
+                        device_guard.emplace(ctx_, rank);
+                        arena_guard.emplace(work_, rank);
+                    }
+                    auto rank_scope = work_.scope();
+                    Tensor source_plane = fc_in;
+                    if (rank != 0) {
+                        source_plane = work_.alloc(DType::BF16, {2 * width, T});
+                        runtime.forward[rank - 1].recv(source_plane.data, send_bytes, slot,
+                                                       ctx_.stream);
+                    }
+                    Tensor target =
+                        mtp_fc::stem_output(static_cast<std::int32_t>(rank), width, T);
+                    LinearParameters projection = mtp_->input_projection;
+                    projection.weight           = *mtp_fc::weight_for_rank(
+                        static_cast<std::int32_t>(rank));
+                    project(source_plane, projection, target, work_, ctx_.stream);
+                }
+                if (targets_ready) {
+                    x               = mtp_fc::stem_output(0, width, T);
+                    mtp_stem_local_ = true;
+                }
+            }
+        }
+    }
+    if (!mtp_stem_local_) { project(fc_in, mtp_->input_projection, x, work_, s); }
 
     if (ah != nullptr) {
         *ah = roots.attention_hidden;
@@ -629,6 +702,10 @@ void TextContext::mtp_divided_layer(Tensor& x, std::span<const Tensor* const> co
         (!mtp_->rank_ffn.empty() && mtp_->rank_ffn.size() + 1 != ranks)) {
         throw std::logic_error("the MTP layer's shares do not match the tensor-parallel ranks");
     }
+    // The stem may have produced every rank's copy already (NINFER_MTP_FC_PARALLEL); then this
+    // layer must not send or receive it, or the peers would sit behind rank 0's link again.
+    const bool stem_local  = mtp_stem_local_;
+    mtp_stem_local_        = false;
     const std::int32_t T = x.ne[1];
     if (columns < 0 || columns > T) {
         throw std::logic_error("the MTP layer's output columns are out of range");
@@ -667,7 +744,7 @@ void TextContext::mtp_divided_layer(Tensor& x, std::span<const Tensor* const> co
     }
     for (std::size_t rank = 1; rank < ranks; ++rank) {
         runtime.control[rank - 1].send(pack.data, control_bytes, slot, entry);
-        runtime.forward[rank - 1].send(x.data, x.bytes(), slot, entry);
+        if (!stem_local) { runtime.forward[rank - 1].send(x.data, x.bytes(), slot, entry); }
     }
 
     // Each rank's copy of `x`, of the control tensors and its sums, in its own scratch.
@@ -698,9 +775,17 @@ void TextContext::mtp_divided_layer(Tensor& x, std::span<const Tensor* const> co
                 }
             } else {
                 rank_scopes.push_back(work_.scope());
-                replica.x = work_.alloc(x.dtype, {x.ne[0], T});
-                runtime.forward[rank - 1].recv(replica.x.data, replica.x.bytes(), slot,
-                                               ctx_.stream);
+                if (stem_local) {
+                    // The stem ran on this rank's device; its residual plane is already here.
+                    replica.x = mtp_fc::stem_output(static_cast<std::int32_t>(rank), x.ne[0], T);
+                    if (replica.x.data == nullptr) {
+                        throw std::logic_error("the MTP parallel stem left no output for a rank");
+                    }
+                } else {
+                    replica.x = work_.alloc(x.dtype, {x.ne[0], T});
+                    runtime.forward[rank - 1].recv(replica.x.data, replica.x.bytes(), slot,
+                                                   ctx_.stream);
+                }
                 Tensor received = work_.alloc(DType::I32, {static_cast<std::int32_t>(total)});
                 runtime.control[rank - 1].recv(received.data, control_bytes, slot, ctx_.stream);
                 for (std::size_t i = 0; i < control.size(); ++i) {
