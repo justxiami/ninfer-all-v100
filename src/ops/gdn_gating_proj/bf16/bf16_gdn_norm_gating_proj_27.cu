@@ -9,7 +9,27 @@
 
 #include <cuda_bf16.h>
 
+#include <cstdlib>
+
 namespace ninfer::ops::detail {
+
+// NINFER_GDN_WIDE_TILE: at decode widths (tokens <= 8) a single CTA per head covers every token
+// instead of ceil(tokens/2) of them, so a head's a/b weights are loaded once a layer rather than
+// ceil(tokens/2) times. Tile only says how many tokens a CTA walks: every token keeps its own
+// aa/bb/ss accumulator and the per-token reduction (warp_reduce_sum over the D chunks, then the
+// fixed [3][t][warps] combine) is untouched, so the arithmetic is bit-identical to the split form.
+// Costs a third fewer weight loads but also a third of the CTAs, so the sign is not obvious -- the
+// value is the token tile to scan with: 0 (or unset) keeps today's split, 4 and 8 are the two wider
+// forms. Threads stays 512 because *it* is what the reduction order depends on.
+inline int gdn_wide_tile() {
+    static const int tile = [] {
+        const char* raw = std::getenv("NINFER_GDN_WIDE_TILE");
+        if (raw == nullptr) { return 0; }
+        const int value = std::atoi(raw);
+        return value == 8 ? 8 : (value == 4 ? 4 : 0);
+    }();
+    return tile;
+}
 namespace {
 // Each head computes both control dots and the complete norm. RMS scaling can be
 // applied after the dots; h is independently rounded from the full normalized input.
@@ -157,8 +177,13 @@ void bf16_gdn_norm_gating_proj_27_launch(const Tensor& x, const Tensor& norm_wei
         }
     };
     const int tokens = x.ne[1];
+    const int wide   = gdn_wide_tile();
     if (tokens <= 2)
         launch.template operator()<1, 512>();
+    else if (tokens <= 8 && wide == 8)
+        launch.template operator()<8, 512>();
+    else if (tokens <= 8 && wide == 4)
+        launch.template operator()<4, 512>();
     else if (tokens <= 14)
         launch.template operator()<2, 512>();
     else if (tokens <= 28)
