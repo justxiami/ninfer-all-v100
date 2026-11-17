@@ -25,6 +25,8 @@
 #include <cstddef>
 #include <stdexcept>
 #include <cstdint>
+#include "core/decode_graph.h"
+
 #include <functional>
 #include <span>
 #include <vector>
@@ -439,6 +441,25 @@ private:
     // precede the one probe capture; the probe logs the graph's nodes and discards it.
     int mtp_draft_graph_warmup_ = 4;
     bool mtp_draft_graph_probed_ = false;
+
+    // One entry per draft step: a step's work is issued on every rank's stream from this one driver
+    // thread, so its graph is one per rank, launched in rank order. The step is identified by the
+    // token buffer it consumes (`draft_tokens[i-1]`), which is the same allocation every round.
+    struct MtpDraftGraph {
+        const void* token = nullptr;
+        std::vector<DecodeGraphDefinition> definition;
+        std::vector<DecodeGraphExecutable> executable;
+        std::uint32_t visible = 0;   // the window the graph's scalar arguments were captured with
+        bool ready = false;
+        void reset() noexcept;
+    };
+    std::vector<MtpDraftGraph> mtp_draft_graph_steps_;
+    bool mtp_draft_graph_off_ = false;   // latched on the first failure: the step stays eager
+    [[nodiscard]] MtpDraftGraph& mtp_draft_graph_step(const void* token);
+    [[nodiscard]] bool mtp_draft_graph_capture(MtpDraftGraph& step, std::uint32_t visible,
+                                               const std::function<void()>& body);
+    [[nodiscard]] bool mtp_draft_graph_patch(MtpDraftGraph& step, std::uint32_t visible);
+    void mtp_draft_graph_launch(MtpDraftGraph& step);
     void mtp_forward_tail(Tensor& x, const Tensor& ah, const Tensor& positions,
                           const Tensor& rope_positions,
                           ops::CausalAttentionExecutionEnvelope envelope, Tensor& mtp_hidden);

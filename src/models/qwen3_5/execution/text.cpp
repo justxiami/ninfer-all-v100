@@ -1911,18 +1911,12 @@ bool mtp_draft_graph_enabled() {
     return enabled;
 }
 
-const char* node_type_name(cudaGraphNodeType type) {
-    switch (type) {
-    case cudaGraphNodeTypeKernel: return "kernel";
-    case cudaGraphNodeTypeMemcpy: return "memcpy";
-    case cudaGraphNodeTypeMemset: return "memset";
-    case cudaGraphNodeTypeHost: return "host";
-    case cudaGraphNodeTypeGraph: return "graph";
-    case cudaGraphNodeTypeEmpty: return "empty";
-    case cudaGraphNodeTypeWaitEvent: return "wait_event";
-    case cudaGraphNodeTypeEventRecord: return "event_record";
-    default: return "?";
-    }
+bool mtp_draft_graph_probe_enabled() {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("NINFER_MTP_DRAFT_GRAPH_PROBE");
+        return raw != nullptr && raw[0] != '\0' && std::strcmp(raw, "0") != 0;
+    }();
+    return enabled;
 }
 
 } // namespace
@@ -2009,7 +2003,7 @@ void TextContext::mtp_draft_graph_probe(const std::function<void()>& body) {
                     ++kernels;
                     std::fprintf(stderr,
                                  "[mtp-draft-graph] rank %zu node %zu kernel func=%p grid=(%u,%u,%u) "
-                                 "block=(%u,%u,%u) shared=%zu\n",
+                                 "block=(%u,%u,%u) shared=%u\n",
                                  rank, i, reinterpret_cast<void*>(params.func), params.gridDim.x,
                                  params.gridDim.y, params.gridDim.z, params.blockDim.x,
                                  params.blockDim.y, params.blockDim.z, params.sharedMemBytes);
@@ -2028,6 +2022,164 @@ void TextContext::mtp_draft_graph_probe(const std::function<void()>& body) {
                  "[mtp-draft-graph] probe done: %zu ranks, %zu kernel nodes total; the step stays "
                  "eager until a replay path exists\n",
                  ranks, total);
+}
+
+void TextContext::MtpDraftGraph::reset() noexcept {
+    executable.clear();
+    definition.clear();
+    ready   = false;
+    token   = nullptr;
+    visible = 0;
+}
+
+TextContext::MtpDraftGraph& TextContext::mtp_draft_graph_step(const void* token_ptr) {
+    for (auto& step : mtp_draft_graph_steps_) {
+        if (step.token == token_ptr) { return step; }
+    }
+    mtp_draft_graph_steps_.emplace_back();
+    MtpDraftGraph& step = mtp_draft_graph_steps_.back();
+    step.token          = token_ptr;
+    step.definition.resize(ctx_.device_ids().size());
+    step.executable.resize(ctx_.device_ids().size());
+    return step;
+}
+
+// Captures one draft step on every rank's stream at once: the step's work is issued on all of them
+// from this thread, and its push exchange polls across them, so a capture that covered one stream
+// would leave the peers' live kernels polling for a push that is only recorded.
+bool TextContext::mtp_draft_graph_capture(MtpDraftGraph& step, std::uint32_t visible,
+                                          const std::function<void()>& body) {
+    const std::size_t ranks = ctx_.device_ids().size();
+    const void* key         = step.token;
+    step.reset();
+    step.token = key;
+    step.definition.resize(ranks);
+    step.executable.resize(ranks);
+
+    int saved_device = 0;
+    if (cudaGetDevice(&saved_device) != cudaSuccess) { return false; }
+    std::vector<cudaGraph_t> graphs(ranks, nullptr);
+    const auto end_captures = [&](std::size_t from) {
+        for (std::size_t rank = from; rank < ranks; ++rank) {
+            (void)cudaSetDevice(ctx_.device_ids()[rank]);
+            cudaGraph_t discard = nullptr;
+            (void)cudaStreamEndCapture(ctx_.stream_for_rank(rank), &discard);
+            if (discard != nullptr) { (void)cudaGraphDestroy(discard); }
+        }
+        (void)cudaGetLastError();
+    };
+    for (std::size_t rank = 0; rank < ranks; ++rank) {
+        if (cudaSetDevice(ctx_.device_ids()[rank]) != cudaSuccess ||
+            cudaStreamBeginCapture(ctx_.stream_for_rank(rank), cudaStreamCaptureModeThreadLocal) !=
+                cudaSuccess) {
+            (void)cudaGetLastError();
+            end_captures(0);
+            (void)cudaSetDevice(saved_device);
+            return false;
+        }
+    }
+    try {
+        body();
+    } catch (...) {
+        end_captures(0);
+        (void)cudaSetDevice(saved_device);
+        throw;
+    }
+    for (std::size_t rank = 0; rank < ranks; ++rank) {
+        (void)cudaSetDevice(ctx_.device_ids()[rank]);
+        if (cudaStreamEndCapture(ctx_.stream_for_rank(rank), &graphs[rank]) != cudaSuccess ||
+            graphs[rank] == nullptr) {
+            (void)cudaGetLastError();
+            for (std::size_t done = 0; done < ranks; ++done) {
+                if (graphs[done] != nullptr) { (void)cudaGraphDestroy(graphs[done]); }
+            }
+            end_captures(rank + 1);
+            (void)cudaSetDevice(saved_device);
+            return false;
+        }
+    }
+    (void)cudaSetDevice(saved_device);
+    step.visible = visible;
+    for (std::size_t rank = 0; rank < ranks; ++rank) {
+        step.definition[rank].adopt(graphs[rank]);
+        graphs[rank] = nullptr;
+        if (cudaSetDevice(ctx_.device_ids()[rank]) != cudaSuccess) { return false; }
+        try {
+            step.executable[rank].instantiate(step.definition[rank]);
+        } catch (...) {
+            (void)cudaSetDevice(saved_device);
+            return false;
+        }
+    }
+    (void)cudaSetDevice(saved_device);
+    step.ready = true;
+    return true;
+}
+
+// The launcher decomposes CausalAttentionExecutionEnvelope into kernel scalars, so a replay rewrites
+// those: `logical_capacity` (attention, argument 13) and `visible_capacity` (reducer, argument 9)
+// both carry max_visible_keys, i.e. this round's window. The wave count (arguments 14 and 11) is
+// derived from the same window by a host helper this translation unit cannot call, so a capture is
+// retaken whenever the window leaves the 256-position band it was taken in -- coarser than any
+// input of that helper, which is what keeps the captured wave count valid.
+bool TextContext::mtp_draft_graph_patch(MtpDraftGraph& step, std::uint32_t visible) {
+    constexpr std::uint32_t kWindowBand = 256;
+    if (!step.ready || visible / kWindowBand != step.visible / kWindowBand) { return false; }
+    if (visible == step.visible) { return true; }
+    const auto window = static_cast<std::int32_t>(visible);
+    const auto target = static_cast<std::int32_t>(step.visible);
+    for (std::size_t rank = 0; rank < step.definition.size(); ++rank) {
+        cudaGraph_t graph   = step.definition[rank].handle();
+        cudaGraphExec_t exec = step.executable[rank].handle();
+        if (graph == nullptr || exec == nullptr) { return false; }
+        std::size_t count = 0;
+        if (cudaGraphGetNodes(graph, nullptr, &count) != cudaSuccess || count == 0) { return false; }
+        std::vector<cudaGraphNode_t> nodes(count);
+        if (cudaGraphGetNodes(graph, nodes.data(), &count) != cudaSuccess) { return false; }
+        int patched = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            cudaGraphNodeType type = cudaGraphNodeTypeEmpty;
+            if (cudaGraphNodeGetType(nodes[i], &type) != cudaSuccess ||
+                type != cudaGraphNodeTypeKernel) {
+                continue;
+            }
+            cudaKernelNodeParams params{};
+            if (cudaGraphKernelNodeGetParams(nodes[i], &params) != cudaSuccess) { return false; }
+            const bool attention = params.blockDim.x == 128 && params.blockDim.y == 1 &&
+                                   params.gridDim.x == 1 && params.gridDim.y == 1;
+            const bool reducer = params.blockDim.x == 256 && params.blockDim.y == 1 &&
+                                 params.gridDim.x == 6 && params.gridDim.y == 1;
+            if (!attention && !reducer) { continue; }
+            const int argument = attention ? 13 : 9;
+            auto* value = static_cast<std::int32_t*>(params.kernelParams[argument]);
+            if (value == nullptr || *value != target) { continue; }
+            *value = window;
+            if (cudaGraphExecKernelNodeSetParams(exec, nodes[i], &params) != cudaSuccess) {
+                *value = target;
+                (void)cudaGetLastError();
+                return false;
+            }
+            cudaKernelNodeParams readback{};
+            if (cudaGraphKernelNodeGetParams(nodes[i], &readback) != cudaSuccess) { return false; }
+            if (*static_cast<std::int32_t*>(readback.kernelParams[argument]) != window) {
+                return false;
+            }
+            ++patched;
+        }
+        if (patched != 2) { return false; }
+    }
+    step.visible = visible;
+    return true;
+}
+
+void TextContext::mtp_draft_graph_launch(MtpDraftGraph& step) {
+    int saved_device = 0;
+    if (cudaGetDevice(&saved_device) != cudaSuccess) { return; }
+    for (std::size_t rank = 0; rank < step.executable.size(); ++rank) {
+        (void)cudaSetDevice(ctx_.device_ids()[rank]);
+        step.executable[rank].launch(ctx_.stream_for_rank(rank));
+    }
+    (void)cudaSetDevice(saved_device);
 }
 
 void TextContext::mtp_forward_ar_step(const Tensor& token, const Tensor& previous_hidden,
@@ -2053,18 +2205,43 @@ void TextContext::mtp_forward_ar_step(const Tensor& token, const Tensor& previou
         auto logits_scope = work_.scope();
         proposal_argmax(mtp_hidden, logits, draft_token);
     };
-    // NINFER_MTP_DRAFT_GRAPH: one probe capture, after the eager warm-up that sizes the arena and
-    // publishes the stem's weight. The capture records the step; the body then runs eagerly so this
-    // call still produces its result.
-    if (mtp_draft_graph_enabled() && !mtp_draft_graph_probed_) {
+    // NINFER_MTP_DRAFT_GRAPH. Eager first, so the arena is sized and the parts that allocate on
+    // their first call have done so outside a capture; then each draft step becomes one graph per
+    // rank, replayed with this round's window patched into the attention's scalar arguments.
+    if (!mtp_draft_graph_enabled() || mtp_draft_graph_off_) {
+        body();
+        return;
+    }
+    if (mtp_draft_graph_probe_enabled() && !mtp_draft_graph_probed_) {
         if (mtp_draft_graph_warmup_ > 0) {
             --mtp_draft_graph_warmup_;
         } else {
             mtp_draft_graph_probed_ = true;
             mtp_draft_graph_probe(body);
         }
+        body();
+        return;
     }
-    body();
+    if (mtp_draft_graph_warmup_ > 0) {
+        --mtp_draft_graph_warmup_;
+        body();
+        return;
+    }
+    const auto window = static_cast<std::uint32_t>(envelope.max_visible_keys);
+    MtpDraftGraph& step = mtp_draft_graph_step(token.data);
+    if (!step.ready || !mtp_draft_graph_patch(step, window)) {
+        // Either this step has no graph yet, or the window left the band the graph was captured in.
+        // A capture records without running, so the launch after it is what produces this result.
+        if (!mtp_draft_graph_capture(step, window, body)) {
+            mtp_draft_graph_off_ = true;
+            std::fprintf(stderr,
+                         "[mtp-draft-graph] capture failed; the draft steps stay eager for this "
+                         "process\n");
+            body();
+            return;
+        }
+    }
+    mtp_draft_graph_launch(step);
 }
 
 void TextContext::ordinary_decode_batch(const Tensor& ids, const Tensor& cache_positions,
