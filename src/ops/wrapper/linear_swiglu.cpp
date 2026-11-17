@@ -6,6 +6,8 @@
 #include "ninfer/ops/linear_swiglu.h"
 #include "ninfer/ops/silu_mul.h"
 
+#include <cstdio>
+
 #include "ops/linear/fp8/fp8_format.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
@@ -335,6 +337,19 @@ void linear_swiglu(const Tensor& x, const Weight& gate_weight, const Weight& up_
     // A prepacked (load-time QPN-permuted) parent cannot ride the pair entry: its kernels read the
     // native order. Falling through to the two linear() calls is both correct and faster -- each
     // takes the packed QPN GEMM, which is where the packed order pays off.
+    // One line, once: whether this pair route is reached at all. The MTP module's FFN does not come
+    // through this wrapper (program/speculative/ffn.cpp runs its two parents as plain linears), so a
+    // diagnostic that only says "the paired arm skipped" would leave that ambiguity open.
+    static bool pair_visited = false;
+    if (!pair_visited) {
+        pair_visited = true;
+        std::fprintf(stderr,
+                     "[qpn-gateup] wrapper pair path visited (gate_layout=%d up_layout=%d "
+                     "n=%d k=%d t=%d)\n",
+                     static_cast<int>(gate_weight.layout), static_cast<int>(up_weight.layout),
+                     static_cast<int>(gate_weight.n), static_cast<int>(gate_weight.k),
+                     static_cast<int>(x.ne[1]));
+    }
     const bool packed_parent = gate_weight.layout == QuantLayout::VoltaQpnPrepacked ||
                                up_weight.layout == QuantLayout::VoltaQpnPrepacked;
     if (!packed_parent &&

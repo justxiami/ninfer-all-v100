@@ -330,23 +330,52 @@ bool qpn_push_knob_on() {
 // NINFER_QPN_GATEUP_PAIRED: both parents carry the loader's QPN prepack, so the pair route is the
 // prepacked QPN kernel's PairedProjection arm rather than the native pair below. Outside that shape
 // or with the knob off, nothing here matches and the caller keeps its existing route.
+// One line, once, naming the first condition that refused the arm and the values it saw. Three
+// windows in a row measured a silent zero here, and a zero cannot tell "never ran" from "ran and did
+// not pay"; this is the same lesson the loader's `q8prepack skipped` line records.
+void pair_prepacked_paired_report(const char* reason, const Tensor& x, const Weight& gate_weight,
+                                  const Weight& up_weight, const Tensor& out) {
+    static bool reported = false;
+    if (reported) { return; }
+    reported = true;
+    std::fprintf(stderr,
+                 "[qpn-gateup] skipped: %s (n=%d k=%d t=%d gate_layout=%d up_layout=%d "
+                 "gate_div=%d up_div=%d gate_divisors=%d knob=%d x=[%d,%d] out=[%d,%d])\n",
+                 reason, static_cast<int>(gate_weight.n), static_cast<int>(gate_weight.k),
+                 static_cast<int>(x.ne[1]), static_cast<int>(gate_weight.layout),
+                 static_cast<int>(up_weight.layout),
+                 gate_weight.weight_divisors == nullptr ? -1 : gate_weight.weight_divisor_rows,
+                 up_weight.weight_divisors == nullptr ? -1 : up_weight.weight_divisor_rows,
+                 gate_weight.weight_divisors != nullptr || up_weight.weight_divisors != nullptr,
+                 nvfp4_volta_qpn_gateup_paired_enabled() ? 1 : 0, static_cast<int>(x.ne[0]),
+                 static_cast<int>(x.ne[1]), static_cast<int>(out.ne[0]), static_cast<int>(out.ne[1]));
+}
+
 bool pair_prepacked_paired_supported(const Tensor& x, const Weight& gate_weight,
                                      const Weight& up_weight, const Tensor& out,
                                      LinearPolicy policy) {
-    if (policy == LinearPolicy::AllowNvfp4Int8) { return false; }
-    if (x.dtype != DType::BF16 || out.dtype != DType::BF16) { return false; }
+    const auto refuse = [&](const char* reason) {
+        pair_prepacked_paired_report(reason, x, gate_weight, up_weight, out);
+        return false;
+    };
+    if (policy == LinearPolicy::AllowNvfp4Int8) { return refuse("policy is the int8 one"); }
+    if (x.dtype != DType::BF16 || out.dtype != DType::BF16) { return refuse("dtype"); }
     if (!x.is_contiguous() || !out.is_contiguous() || x.ne[2] != 1 || x.ne[3] != 1 ||
         out.ne[2] != 1 || out.ne[3] != 1) {
-        return false;
+        return refuse("contiguity or trailing dims");
     }
     const std::int32_t n = gate_weight.n;
     const std::int32_t k = gate_weight.k;
     const std::int32_t t = x.ne[1];
     if (up_weight.n != n || up_weight.k != k || x.ne[0] != k || out.ne[0] != n ||
         out.ne[1] != t) {
-        return false;
+        return refuse("geometry (parents disagree, or x/out do not match them)");
     }
-    return nvfp4_volta_qpn_gateup_paired_applies(gate_weight, up_weight, t);
+    if (!nvfp4_volta_qpn_gateup_paired_applies(gate_weight, up_weight, t)) {
+        return refuse("applies() refused -- knob off, a parent is not VoltaQpnPrepacked, n/k is not "
+                      "4352/5120, t is outside 4..6, or the divisors differ");
+    }
+    return true;
 }
 
 bool nvfp4_linear_swiglu_pair_qpn_gateup_paired_supported(const Tensor& x,
