@@ -210,6 +210,32 @@ struct TensorParallelPushTargets {
     int count                           = 0;
 };
 
+// NINFER_TP_PUSH_AR: one kernel per exchange, the shape the production fork uses. Every rank
+// stores its partial into the column it owns in every *other* rank's mailbox with 16-byte posted
+// stores, then polls the columns the other ranks own in its own mailbox, adds the partials in rank
+// order, adds the residual and rounds once, and clears what it read. The data is its own arrival
+// mark -- a 16-byte store is atomic on the link, and a pack still carrying the constructor's 0x7f
+// sentinel has not arrived -- so the exchange needs no flag, no fence and no cross-device event,
+// and its wait is inside the one kernel rather than in the gap before a second one. The parity is
+// the exchange's slot: a rank writes a slot again two exchanges later, after its reduce of the
+// exchange in between, which it only issues after every other rank's publish of that one, so no
+// rank overwrites a pack another is still reading. Off unless NINFER_TP_PUSH_AR is set; see
+// docs/ninfer_all_phase_b_2026-11-17/fork_minimal_port.md.
+//
+// Every rank's own mailbox: kSlots parities, each `ranks` columns of `capacity` bytes, cleared to
+// the sentinel at construction and after every read. `box[r]` is rank r's mailbox, reachable from
+// every rank through peer access.
+struct TensorParallelPushAr {
+    void* box[kMaxRanks] = {};
+    std::int64_t capacity = 0;
+    int rank              = -1;
+    int ranks             = 0;
+    int slot              = 0;
+    [[nodiscard]] bool live() const noexcept {
+        return rank >= 0 && ranks > 1 && capacity > 0 && box[rank] != nullptr;
+    }
+};
+
 // The epoch of the exchange after one of `epoch`: rows start zeroed, as if every word carried
 // epoch 0, so after 2^32 - 1 exchanges the count goes on at 2, which no unwritten word matches and
 // which keeps the parity, the row's slot, alternating.
@@ -396,6 +422,9 @@ private:
         unsigned long long* host_words = nullptr;
         unsigned long long* peer_words = nullptr;
         std::uint32_t* epoch           = nullptr;
+        // NINFER_TP_PUSH_AR: this rank's mailbox (kSlots parities of `ranks` columns),
+        // sentinel filled at construction.
+        void* push_box                 = nullptr;
         // NINFER_QPN_PUSH: set when a projection pushed this slot's words, checked and cleared by
         // the publish that follows it (see publish_on).
         std::array<bool, kSlots> pushed{};
@@ -480,6 +509,9 @@ private:
     std::vector<Rank> ranks_;
     std::size_t slot_bytes_           = 0;
     bool peer_                        = false;
+    // NINFER_TP_PUSH_AR: the one-kernel exchange (see TensorParallelPushAr).
+    bool push_ar_ok_                  = false;
+    std::size_t push_capacity_        = 0;
     std::size_t words_values_         = 0; // 0 where ranks share a card
     std::size_t scatter_flags_values_ = 0; // 0 where ranks share a card
     std::size_t inbox_values_         = 0; // floats per inbox row

@@ -94,6 +94,32 @@ bool request_error(const std::exception_ptr& error) {
     return false;
 }
 
+// The sampling readback's fence: one non-timing event per thread and device, so a decode step waits
+// for its own device-to-host copy of the sampled ids instead of the head stream's whole queue. An
+// event belongs to the device it was created on and a worker thread may serve another rank's device
+// between calls, so a device change recreates it. See docs/ninfer_all_phase_b_2026-11-17/
+// sampling_tail.md (P2).
+cudaEvent_t sample_readback_event() {
+    struct Cached {
+        int device        = -1;
+        cudaEvent_t event = nullptr;
+    };
+    thread_local Cached cached;
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    if (cached.event == nullptr || cached.device != device) {
+        if (cached.event != nullptr) {
+            // Destroyed under the device that owns it, then the caller's device is restored.
+            CUDA_CHECK(cudaSetDevice(cached.device));
+            (void)cudaEventDestroy(cached.event);
+            CUDA_CHECK(cudaSetDevice(device));
+        }
+        CUDA_CHECK(cudaEventCreateWithFlags(&cached.event, cudaEventDisableTiming));
+        cached.device = device;
+    }
+    return cached.event;
+}
+
 // A prompt's media unit (an image, or a video's frames between two timestamps): its tokens
 // [begin, begin + count) and a key of what they encode, the item's digest, modality, grid and
 // timestamps and the unit's index. Media tokens are placeholders, so a prefix is the same only
@@ -2020,7 +2046,10 @@ struct Qwen4ExpCore::Impl {
         }
         CUDA_CHECK(cudaMemcpyAsync(tokens, sample_out.p, n * sizeof(std::int32_t),
                                    cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        // P2: wait for this readback's own fence, not for the head stream's whole queue.
+        const cudaEvent_t samples_done = sample_readback_event();
+        CUDA_CHECK(cudaEventRecord(samples_done, stream));
+        CUDA_CHECK(ninfer::wait_for_event(samples_done));
         instance.executor->raise_service_failure();
         for (std::size_t b = 0; b < n; ++b) {
             std::int32_t token = tokens[b];

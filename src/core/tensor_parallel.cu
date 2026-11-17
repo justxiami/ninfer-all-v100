@@ -329,6 +329,126 @@ __device__ __forceinline__ std::uint32_t next_words_epoch(std::uint32_t epoch) {
     return next_tensor_parallel_words_epoch(epoch);
 }
 
+// NINFER_TP_PUSH_AR: the largest partial the one-kernel exchange takes, and the sentinel its
+// mailbox packs start with. A 16-byte store is atomic on the link, so a pack is either all sentinel
+// (not arrived) or all values; 0x7f7f7f7f is four 0x7f bytes, which cudaMemset writes, and a value
+// that is exactly that bit pattern is escaped to a NaN on every rank (see push_ar_escaped) rather
+// than mistaken for "not arrived".
+constexpr std::size_t kPushArCapacity    = 256U << 10U;
+constexpr std::uint32_t kPushArSentinel  = 0x7F7F7F7FU;
+constexpr std::uint32_t kPushArEscape    = 0x7FC00000U;
+constexpr unsigned long long kPushArTimeoutNs = 30'000'000'000ULL;
+
+// The mailbox's 16-byte unit: a volatile vector access, which neither caches in L1 nor reorders
+// against another volatile access of the same thread. `uint4` itself has no volatile copy, so the
+// accesses are spelled in PTX, as the fork's push_ar does.
+__device__ __forceinline__ uint4 load_volatile16(const void* address) {
+    uint4 value;
+    asm volatile("ld.volatile.global.v4.b32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(value.x), "=r"(value.y), "=r"(value.z), "=r"(value.w)
+                 : "l"(address)
+                 : "memory");
+    return value;
+}
+
+__device__ __forceinline__ void store_volatile16(void* address, const uint4& value) {
+    asm volatile("st.volatile.global.v4.b32 [%0], {%1, %2, %3, %4};"
+                 :
+                 : "l"(address), "r"(value.x), "r"(value.y), "r"(value.z), "r"(value.w)
+                 : "memory");
+}
+
+// A value of a partial as the mailbox carries it: the sentinel's bit pattern would read as "not
+// arrived", so every rank (its own operand included) takes a NaN in its place instead. A NaN sums
+// to a NaN on every rank, so the replicas stay identical; fork's push_ar does the same.
+__device__ __forceinline__ std::uint32_t push_ar_escaped(std::uint32_t bits) {
+    return bits == kPushArSentinel ? kPushArEscape : bits;
+}
+
+__device__ __forceinline__ float4 push_ar_values(const uint4& pack) {
+    return {__uint_as_float(pack.x), __uint_as_float(pack.y), __uint_as_float(pack.z),
+            __uint_as_float(pack.w)};
+}
+
+// NINFER_TP_PUSH_AR: one rank's whole exchange of `quads` 16-byte packs -- no flag, no fence and
+// no second kernel (see TensorParallelPushAr in core/tensor_parallel.h). Every rank first stores
+// its own partial into the column it owns in every other rank's mailbox, so all four pairs are
+// posted before any rank polls; then it polls the columns the others own in its own mailbox, adds
+// their packs in rank order with its own into the residual and rounds once, and clears what it read.
+template <TensorParallelSum Sum>
+__global__ void tensor_parallel_push_ar_kernel(void* __restrict__ out, const float* __restrict__ own,
+                                               std::int64_t quads, bool vector,
+                                               TensorParallelPushAr push) {
+    const int ranks = push.ranks;
+    const int rank  = push.rank;
+    const std::int64_t parities = static_cast<std::int64_t>(push.slot) * ranks;
+    unsigned char* const mine =
+        static_cast<unsigned char*>(push.box[rank]) + parities * push.capacity;
+    const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+    const std::int64_t thread = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const unsigned long long begun = words_clock();
+    const uint4 sentinel{kPushArSentinel, kPushArSentinel, kPushArSentinel, kPushArSentinel};
+    // Every rank's column of this parity starts in its own memory, so a rank that is writing does
+    // not disturb a mailbox another is reading.
+    for (std::int64_t q = thread; q < quads; q += stride) {
+        const uint4 value = *reinterpret_cast<const uint4*>(own + 4 * q);
+        const uint4 pack{push_ar_escaped(value.x), push_ar_escaped(value.y),
+                         push_ar_escaped(value.z), push_ar_escaped(value.w)};
+        for (int other = 0; other < ranks; ++other) {
+            if (other == rank) { continue; }
+            store_volatile16(static_cast<unsigned char*>(push.box[other]) +
+                                 (parities + rank) * push.capacity + 16 * q,
+                             pack);
+        }
+        // The partials add in rank order, as the protocol's reduce does, so the sum is the one the
+        // band's whole reduce would have written.
+        float4 sum{};
+        for (int other = 0; other < ranks; ++other) {
+            uint4 seen = pack;
+            if (other != rank) {
+                const unsigned char* const row =
+                    mine + static_cast<std::int64_t>(other) * push.capacity + 16 * q;
+                seen = load_volatile16(row);
+                std::uint32_t spins = 0;
+                while (seen.x == kPushArSentinel || seen.y == kPushArSentinel ||
+                       seen.z == kPushArSentinel || seen.w == kPushArSentinel) {
+                    if ((++spins & 4095U) == 0 &&
+                        words_clock() - begun > kPushArTimeoutNs) {
+                        printf("ninfer: a tensor-parallel push exchange waited %llu s for rank %d\n",
+                               kPushArTimeoutNs / 1'000'000'000ULL, other);
+                        __trap();
+                    }
+                    seen = load_volatile16(row);
+                }
+            }
+            const float4 part = push_ar_values(seen);
+            if (other == 0) {
+                sum = part;
+            } else {
+                sum.x += part.x;
+                sum.y += part.y;
+                sum.z += part.z;
+                sum.w += part.w;
+            }
+        }
+        if (vector) {
+            store_sum4<Sum>(out, 4 * q, sum);
+        } else {
+            store_sum<Sum>(out, 4 * q + 0, sum.x);
+            store_sum<Sum>(out, 4 * q + 1, sum.y);
+            store_sum<Sum>(out, 4 * q + 2, sum.z);
+            store_sum<Sum>(out, 4 * q + 3, sum.w);
+        }
+        // Cleared only after this thread has the values: the next exchange of this parity reads
+        // the sentinel as "not arrived" (see TensorParallelPushAr).
+        for (int other = 0; other < ranks; ++other) {
+            if (other == rank) { continue; }
+            store_volatile16(mine + static_cast<std::int64_t>(other) * push.capacity + 16 * q,
+                             sentinel);
+        }
+    }
+}
+
 // One rank's words exchange: stores its words into every row of `targets` (its own host row, or
 // its row in every other rank's memory), then reads rank r's words from `sources[r]`.
 template <TensorParallelSum Sum>
@@ -868,6 +988,32 @@ std::size_t words_values(std::size_t words_bytes, std::size_t slot_bytes) {
     return std::min(words_bytes, slot_bytes) / sizeof(float);
 }
 
+// On by default, like NINFER_QPN: NINFER_TP_PUSH_AR=0 restores the measured bands' whole peer-read
+// reduce (three cross-device publish events and a second kernel) without a recompile.
+bool push_ar_enabled() {
+    const char* raw = std::getenv("NINFER_TP_PUSH_AR");
+    return raw == nullptr || raw[0] == '\0' || std::strcmp(raw, "0") != 0;
+}
+
+// The largest partial one Words (in-kernel polling) exchange takes, in bytes: the option's 32 KiB, or
+// NINFER_TP_WORDS_BYTES. The default was chosen while the decode partial was 20 KiB (one token); an
+// MTP round's partial is `hidden * (1 + draft)` FP32 values -- 100 KiB at hidden 5120 and draft 4 --
+// which the 32 KiB default left on the measured band (a whole peer read behind cross-device events),
+// so the polling form was never taken in the decode. Both the constructor and device_bytes read it,
+// since the rows it needs are budgeted before the exchange is built.
+std::size_t words_bytes_option() {
+    std::size_t bytes = TensorParallelExchangeOptions{}.words_bytes;
+    if (const char* raw = std::getenv("NINFER_TP_WORDS_BYTES");
+        raw != nullptr && raw[0] != '\0') {
+        char* end                       = nullptr;
+        const unsigned long long parsed = std::strtoull(raw, &end, 0);
+        if (end != raw && parsed >= sizeof(float)) {
+            bytes = static_cast<std::size_t>(parsed) / sizeof(float) * sizeof(float);
+        }
+    }
+    return bytes;
+}
+
 // The largest partial the NCCL branch takes: 1 MiB, or NINFER_TP_NCCL_MAX_BYTES. The group's
 // warmup covers exactly this span, so a larger partial (a prompt chunk's) keeps the exchange's own
 // protocol; the decode partial is 20 KiB.
@@ -1373,9 +1519,10 @@ std::size_t TensorParallelExchange::device_bytes(std::size_t slot_bytes, std::si
     if (peer && ranks > 1 &&
         (transport == TensorParallelTransport::Auto ||
          transport == TensorParallelTransport::PeerWrite)) {
-        const std::size_t words = words_values(TensorParallelExchangeOptions{}.words_bytes, slot_bytes);
+        const std::size_t words = words_values(words_bytes_option(), slot_bytes);
         bytes += kSlots * (ranks - 1) * inbox_values(values, ranks) * sizeof(float) +
                  ranks * kSlots * words * sizeof(unsigned long long);
+        if (push_ar_enabled()) { bytes += kSlots * ranks * std::min(kPushArCapacity, slot_bytes); }
     }
     if (peer && ranks > 1 && transport != TensorParallelTransport::Host) {
         bytes += peer_flags_area_bytes(
@@ -1417,6 +1564,8 @@ TensorParallelExchange::TensorParallelExchange(const DeviceContext& context,
         throw std::invalid_argument("a tensor-parallel slot holds a positive number of floats");
     }
     peer_ = context.peer_access();
+    // NINFER_TP_WORDS_BYTES: how large a partial the polling form may take (see words_bytes_option).
+    options.words_bytes = words_bytes_option();
     // NINFER_TP_FUSE: every partial that fits a polling form takes it (see `poll_forms`). Read
     // here so the option and the environment agree; neither set keeps the measured bands.
     if (const char* fuse = std::getenv("NINFER_TP_FUSE");
@@ -1439,6 +1588,11 @@ TensorParallelExchange::TensorParallelExchange(const DeviceContext& context,
         }
     }
     words_values_ = own_cards ? words_values(options.words_bytes, slot_bytes_) : 0;
+    // NINFER_TP_PUSH_AR: one kernel per exchange (see TensorParallelPushAr). Every rank needs its
+    // own card and peer access between every pair, since the kernel stores into every other rank's
+    // memory and polls its own.
+    push_capacity_ = std::min(kPushArCapacity, slot_bytes_);
+    push_ar_ok_    = push_ar_enabled() && own_cards && peer_ && push_capacity_ >= 4 * sizeof(float);
     scatter_flags_values_ =
         own_cards ? std::min(kScatterFlagsBytes, slot_bytes_) / sizeof(float) : 0;
     inbox_values_ = inbox_values(slot_bytes_ / sizeof(float), context.size());
@@ -1476,6 +1630,11 @@ TensorParallelExchange::TensorParallelExchange(const DeviceContext& context,
             }
             check(cudaMalloc(reinterpret_cast<void**>(&rank.epoch), 2 * sizeof(std::uint32_t)),
                   "cudaMalloc");
+            if (push_ar_ok_) {
+                const std::size_t box = kSlots * ranks_.size() * push_capacity_;
+                check(cudaMalloc(&rank.push_box, box), "push-ar mailbox");
+                check(cudaMemset(rank.push_box, 0x7f, box), "push-ar sentinel");
+            }
             const std::uint32_t count[2] = {options.words_count, 0};
             check(ninfer::copy_and_wait(rank.epoch, count, sizeof(count), cudaMemcpyHostToDevice),
                   "cudaMemcpy");
@@ -1598,6 +1757,7 @@ void TensorParallelExchange::release() noexcept {
         if (rank.peer_words != nullptr) { (void)ninfer::free_device_memory(rank.peer_words); }
         if (rank.epoch != nullptr) { (void)ninfer::free_device_memory(rank.epoch); }
         if (rank.nccl_sum != nullptr) { (void)ninfer::free_device_memory(rank.nccl_sum); }
+        if (rank.push_box != nullptr) { (void)ninfer::free_device_memory(rank.push_box); }
         if (rank.scatter_flags != nullptr) { (void)ninfer::free_host_memory(rank.scatter_flags); }
         if (rank.peer_flags != nullptr) { (void)ninfer::free_device_memory(rank.peer_flags); }
         rank.peer_flags    = nullptr;
@@ -1605,6 +1765,7 @@ void TensorParallelExchange::release() noexcept {
         rank.peer_words    = nullptr;
         rank.epoch         = nullptr;
         rank.nccl_sum      = nullptr;
+        rank.push_box      = nullptr;
         rank.scatter_flags = nullptr;
     }
     // The comms go last: their destroy path may still touch the devices the buffers above lived on.
@@ -2129,6 +2290,11 @@ std::string TensorParallelExchange::describe() const {
     if (nccl_ok_ && nccl_ != nullptr) {
         out += "; NCCL all-reduce for whole peer-read FP32 partials up to " +
                size_text(nccl_max_bytes_) + " (NINFER_TP_NCCL)";
+    }
+    if (push_ar_ok_) {
+        out += "; one-kernel push all-reduce for whole peer-read partials up to " +
+               size_text(push_capacity_) + " (NINFER_TP_PUSH_AR)";
+        if (tp_nccl_enabled()) { out += " (NINFER_TP_NCCL and NINFER_TP_PUSH_AR: push wins)"; }
     } else if (tp_nccl_enabled()) {
         out += "; NINFER_TP_NCCL is set but no NCCL group was built";
         const std::string note = tp_nccl_build_note();
@@ -2141,6 +2307,22 @@ std::string TensorParallelExchange::describe() const {
         out += "; NINFER_QPN_PUSH pushes only into words rows (a route that polls them, or "
                "NINFER_TP_FUSE=1)";
     }
+    // NINFER_TP_MEASURE_LOG: the whole timing matrix, not only the bands that won. The bands say
+    // which route an exchange takes; this says what every route cost at every size timed, which is
+    // what a change to the polling capacity (NINFER_TP_WORDS_BYTES) or to a form has to be judged
+    // against. One line per (route, size), in the order measured, FP32 partials.
+    if (const char* dump = std::getenv("NINFER_TP_MEASURE_LOG");
+        dump != nullptr && dump[0] != '\0' && std::strcmp(dump, "0") != 0) {
+        for (const TensorParallelBand& timing : timings_) {
+            char text[160];
+            std::snprintf(text, sizeof(text),
+                          "\n  measured %s %s at %zu bytes: %.2f us",
+                          tensor_parallel_transport_name(timing.route.transport),
+                          tensor_parallel_form_name(timing.route.form), timing.bytes,
+                          timing.microseconds);
+            out += text;
+        }
+    }
     return out;
 }
 
@@ -2149,6 +2331,16 @@ TensorParallelRoute TensorParallelExchange::route(std::size_t bytes, TensorParal
     // NINFER_TP_NCCL: reduce_on sums every partial the branch takes with the collective itself, and
     // it gates on the whole peer-read route. Pin that route for the sizes the branch covers: a
     // measured Scatter/ScatterFlags band would otherwise make the switch silently do nothing.
+    // NINFER_TP_PUSH_AR: the one-kernel exchange moves the partial itself and takes no publish, so
+    // pin the route whose publish moves nothing (a whole peer read). Every rank reaches this by the
+    // same bytes and the same flags, so every rank takes it: a route that differed across ranks
+    // would leave one rank polling a mailbox the others never wrote.
+    if (push_ar_ok_ && bytes != 0 && bytes <= push_capacity_ &&
+        partials == TensorParallelPartials::Fp32 && sum != TensorParallelSum::StoreFp32) {
+        const TensorParallelRoute shared{TensorParallelTransport::PeerRead,
+                                         TensorParallelForm::Whole};
+        if (legal(shared, bytes)) { return shared; }
+    }
     if (nccl_ok_ && bytes <= nccl_max_bytes_) {
         const TensorParallelRoute nccl{peer_ ? TensorParallelTransport::PeerRead
                                              : TensorParallelTransport::Host,
@@ -2490,6 +2682,38 @@ void TensorParallelExchange::reduce_on(TensorParallelRoute route, std::size_t ra
     Rank& self = ranks_[rank];
     DeviceBinding bind(self.device);
     const bool rounded = partials != TensorParallelPartials::Fp32;
+    // NINFER_TP_PUSH_AR: one kernel for the whole exchange (see TensorParallelPushAr). The route is
+    // pinned to a whole peer read above, so this rank's publish moved nothing and the partial is
+    // still in its slot: the kernel stores it into every other rank's mailbox itself, polls theirs,
+    // sums in rank order, adds the residual and rounds once. No cross-device event, no second
+    // kernel, and nothing here depends on a per-rank measurement, so every rank takes this branch
+    // for the same exchanges.
+    if (push_ar_ok_ && !rounded && count > 0 && contributors == ranks_.size() &&
+        sum != TensorParallelSum::StoreFp32 && piece.index == 0 && piece.offset == 0 &&
+        route.transport == TensorParallelTransport::PeerRead &&
+        route.form == TensorParallelForm::Whole && count % 4 == 0 &&
+        static_cast<std::size_t>(count) * sizeof(float) <= push_capacity_) {
+        TensorParallelPushAr push{};
+        push.capacity = static_cast<std::int64_t>(push_capacity_);
+        push.rank     = static_cast<int>(rank);
+        push.ranks    = static_cast<int>(ranks_.size());
+        push.slot     = static_cast<int>(slot % kSlots);
+        for (std::size_t r = 0; r < ranks_.size(); ++r) { push.box[r] = ranks_[r].push_box; }
+        const std::int64_t quads = count / 4;
+        const int threads        = 256;
+        const int blocks         = static_cast<int>(
+            std::min<std::int64_t>((quads + 2 * threads - 1) / (2 * threads), 4096));
+        const bool vector = aligned(out, 16) && aligned(self.device_slot[slot], 16);
+        if (sum == TensorParallelSum::AddBf16) {
+            tensor_parallel_push_ar_kernel<TensorParallelSum::AddBf16>
+                <<<blocks, threads, 0, stream>>>(out, self.device_slot[slot], quads, vector, push);
+        } else {
+            tensor_parallel_push_ar_kernel<TensorParallelSum::StoreBf16>
+                <<<blocks, threads, 0, stream>>>(out, self.device_slot[slot], quads, vector, push);
+        }
+        check(cudaPeekAtLastError(), "push-ar launch");
+        return;
+    }
     // NINFER_TP_NCCL: sum the ranks' FP32 partials with a NCCL all-reduce. NCCL keeps the rendezvous
     // inside its own kernel, so the host issues it on the producer's stream immediately after the
     // producer instead of wiring three cross-device publish events first -- the eager-launch cost

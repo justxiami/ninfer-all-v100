@@ -1253,8 +1253,12 @@ void TextContext::project_head(const Tensor& hidden, const LinearParameters& who
                            static_cast<std::size_t>(columns);
         tp.heads[rank - 1].recv(buffer.data, bytes, head_slot, entry);
         place(rank);
-        tp.joined[rank - 1].wait(entry);
     }
+    // P0: join the peers' streams once every share is in place, not one rank at a time. A rank whose
+    // rows land late no longer holds up the recv of the ranks behind it; the pass still ends joined,
+    // as at the trailing joins above (`:537`, `:837`). See docs/ninfer_all_phase_b_2026-11-17/
+    // sampling_tail.md. `recv` must stay paired with `place` above: both use the one `buffer`.
+    for (std::size_t rank = 1; rank < ranks; ++rank) { tp.joined[rank - 1].wait(entry); }
 }
 
 void TextContext::mtp_forward_batch(const Tensor& ids, const Tensor& hidden,
