@@ -58,6 +58,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <initializer_list>
 #include <limits>
@@ -430,6 +431,19 @@ void TextContext::set_gdn_state_action(GdnStateAction action,
     replay_records_   = replay_records;
 }
 
+namespace {
+// NINFER_MTP_RMSNORM_PAIR: the MTP stem's two adjacent [hidden, T] norms as one launch. Off by
+// default; see ops::rmsnorm_pair for the contract (it is the two calls' arithmetic either way).
+bool mtp_rmsnorm_pair_enabled() {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("NINFER_MTP_RMSNORM_PAIR");
+        return raw != nullptr && raw[0] != '\0' && std::strcmp(raw, "0") != 0 &&
+               std::strcmp(raw, "off") != 0;
+    }();
+    return enabled;
+}
+} // namespace
+
 void TextContext::mtp_forward_stem(const Tensor& ids, const Tensor& hidden,
                                    const Tensor* input_embeddings, Tensor& x, Tensor* ah) {
     cudaStream_t s     = ctx_.stream;
@@ -455,8 +469,19 @@ void TextContext::mtp_forward_stem(const Tensor& ids, const Tensor& hidden,
 
     Tensor e = roots.normalized_embedding;
     Tensor h = roots.normalized_hidden;
-    ops::rmsnorm(emb, mtp_->embedding_norm, config_.rms_norm_eps, true, e, s);
-    ops::rmsnorm(flat_hidden, mtp_->hidden_norm, config_.rms_norm_eps, true, h, s);
+    // The two norms are adjacent, share the geometry and differ only in their weight, so one launch
+    // serves both rows ranges (NINFER_MTP_RMSNORM_PAIR; ops::rmsnorm_pair falls back to the two
+    // calls for any geometry it does not cover, and its arithmetic is those calls' arithmetic).
+    // Together with the launch count this is what the draft step's boundary spin is made of: each
+    // launch is issued per rank, so one fewer per step is one fewer skew unit.
+    if (mtp_rmsnorm_pair_enabled() && emb.is_contiguous() && flat_hidden.is_contiguous() &&
+        e.is_contiguous() && h.is_contiguous() && emb.ne[0] == flat_hidden.ne[0]) {
+        ops::rmsnorm_pair(emb, mtp_->embedding_norm, e, flat_hidden, mtp_->hidden_norm, h,
+                          config_.rms_norm_eps, true, s);
+    } else {
+        ops::rmsnorm(emb, mtp_->embedding_norm, config_.rms_norm_eps, true, e, s);
+        ops::rmsnorm(flat_hidden, mtp_->hidden_norm, config_.rms_norm_eps, true, h, s);
+    }
 
     Tensor fc_in = roots.packed_input;
     ops::mtp_pack_fc_input(e, h, fc_in, s);

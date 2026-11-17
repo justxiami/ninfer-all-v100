@@ -23,4 +23,18 @@ namespace ninfer::ops {
 void rmsnorm(const Tensor& x, const Tensor& weight, float eps, bool unit_offset, Tensor& out,
              cudaStream_t stream);
 
+/**
+ * Two RMSNorms of one geometry in a single launch:
+ *   out0 = rmsnorm(x0, weight0), out1 = rmsnorm(x1, weight1), both with `unit_offset` as above.
+ *
+ * Each pair keeps the one-tensor contract term for term: same formula, same eps, same gain rule,
+ * and the same per-row reduction the single-tensor Op performs. Both tensors must satisfy that
+ * Op's requirements and share `ne[0]`; they need not share a row count. A device or geometry the
+ * fused form does not cover falls back to the two `rmsnorm` calls inside this Op, so the result is
+ * always the two calls' result -- there is no second numerical contract to reason about.
+ */
+void rmsnorm_pair(const Tensor& x0, const Tensor& weight0, Tensor& out0, const Tensor& x1,
+                  const Tensor& weight1, Tensor& out1, float eps, bool unit_offset,
+                  cudaStream_t stream);
+
 } // namespace ninfer::ops

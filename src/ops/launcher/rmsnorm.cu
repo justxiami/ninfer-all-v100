@@ -2,6 +2,7 @@
 #include "ops/launcher/rmsnorm.h"
 
 #include "ops/kernel/rmsnorm.cuh"
+#include "ops/kernel/rmsnorm_pair.cuh"
 #include "core/device_launch.h"
 #include "core/pdl.cuh"
 
@@ -163,7 +164,62 @@ void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tens
     }
 }
 
+// The pair form's one covered geometry: the same instantiation the single-row launcher picks for
+// d == 5120 and an ungated epilogue (256 threads, ten pairs per thread, hoisted gains, fixed width),
+// one CTA per row over both parts.
+template <RmsEpilogue Epilogue>
+void launch_rmsnorm_pair5120(const Tensor& x0, const Tensor& weight0, Tensor& out0,
+                             const Tensor& x1, const Tensor& weight1, Tensor& out1,
+                             std::int64_t rows0, std::int32_t d, float eps, cudaStream_t stream) {
+    static_assert(!rms_has_gate(Epilogue), "only the ungated epilogues reach the pair form");
+    constexpr int kBlock = 256;
+    const dim3 grid(static_cast<unsigned>(rows0 + out1.numel() / d));
+    CUDA_CHECK(pdl::launch_consumer(
+        {grid, dim3(kBlock), 0, stream},
+        rmsnorm_cta_pair_bf16x2_kernel<Epilogue, kBlock, 10, true, 5120>,
+        reinterpret_cast<const __nv_bfloat162*>(x0.data),
+        reinterpret_cast<const __nv_bfloat162*>(weight0.data),
+        reinterpret_cast<__nv_bfloat162*>(out0.data), rows0,
+        reinterpret_cast<const __nv_bfloat162*>(x1.data),
+        reinterpret_cast<const __nv_bfloat162*>(weight1.data),
+        reinterpret_cast<__nv_bfloat162*>(out1.data), d, eps));
+}
+
 } // namespace
+
+void rmsnorm_pair_launch(const Tensor& x0, const Tensor& weight0, Tensor& out0, const Tensor& x1,
+                         const Tensor& weight1, Tensor& out1, float eps, bool unit_offset,
+                         cudaStream_t stream) {
+    const std::int32_t d = x0.ne[0];
+    const bool pair = d > 0 && d == x1.ne[0] && weight0.ne[0] == d && weight1.ne[0] == d &&
+                      out0.ne[0] == d && out1.ne[0] == d && d == 5120;
+    const auto aligned2 = [](const void* p) {
+        return (reinterpret_cast<std::uintptr_t>(p) & (alignof(__nv_bfloat162) - 1)) == 0;
+    };
+    if (!pair || !aligned2(x0.data) || !aligned2(x1.data) || !aligned2(weight0.data) ||
+        !aligned2(weight1.data) || !aligned2(out0.data) || !aligned2(out1.data)) {
+        // Any geometry this form does not cover takes the two calls it would have taken.
+        rmsnorm_launch(x0, weight0, eps, unit_offset, nullptr, false, out0, stream);
+        rmsnorm_launch(x1, weight1, eps, unit_offset, nullptr, false, out1, stream);
+        return;
+    }
+    const std::int64_t rows0 = out0.numel() / d;
+    const std::int64_t rows1 = out1.numel() / d;
+    if (rows0 <= 0 || rows1 <= 0 || rows0 + rows1 > std::numeric_limits<int>::max()) {
+        throw std::overflow_error("rmsnorm pair: row count exceeds CUDA grid limit");
+    }
+    // The instantiation the single-row launcher picks for d == 5120 and an ungated epilogue:
+    // 256 threads, ten pairs per thread, hoisted gains, fixed width (launch_rmsnorm_pair5120).
+    (void)rows1;
+    if (unit_offset) {
+        launch_rmsnorm_pair5120<RmsEpilogue::Offset>(x0, weight0, out0, x1, weight1, out1, rows0, d,
+                                                    eps, stream);
+    } else {
+        launch_rmsnorm_pair5120<RmsEpilogue::Plain>(x0, weight0, out0, x1, weight1, out1, rows0, d,
+                                                    eps, stream);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void rmsnorm_launch(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,
                     const Tensor* z, bool sigmoid_gate, Tensor& out, cudaStream_t stream) {
