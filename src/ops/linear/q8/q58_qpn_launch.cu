@@ -84,9 +84,10 @@ void launch_q4_arm(const Q48Planes& p, OutputPolicy output, cudaStream_t stream)
 // destination and the kernel body is unchanged, so the outputs are the per-part launches' outputs.
 bool q8_grouped_enabled() {
     static const bool enabled = [] {
+        // Default on: measured -0.63 ms/round and byte-identical (R3 W10 + verify_numerics).
         const char* raw = std::getenv("NINFER_Q8_GROUPED");
-        return raw != nullptr && raw[0] != '\0' && std::strcmp(raw, "0") != 0 &&
-               std::strcmp(raw, "off") != 0;
+        if (raw == nullptr || raw[0] == '\0') { return true; }
+        return std::strcmp(raw, "0") != 0 && std::strcmp(raw, "off") != 0;
     }();
     return enabled;
 }

@@ -91,9 +91,11 @@ void prepack_qpn_weight_object(Weight& weight) {
 // per eight-token chunk.
 bool q8_prepack_enabled() {
     static const bool enabled = [] {
+        // Default on (scope �� q8_prepack_sm70.cu): measured -0.24 (head) + -0.31 (MTP) ms/round,
+        // byte-identical. NINFER_Q8_PREPACK=0 restores the row-split order.
         const char* raw = std::getenv("NINFER_Q8_PREPACK");
-        return raw != nullptr && raw[0] != '\0' && std::strcmp(raw, "0") != 0 &&
-               std::strcmp(raw, "off") != 0;
+        if (raw == nullptr || raw[0] == '\0') { return true; }
+        return std::strcmp(raw, "0") != 0 && std::strcmp(raw, "off") != 0;
     }();
     return enabled;
 }

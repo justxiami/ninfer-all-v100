@@ -186,8 +186,10 @@ bool nvfp4_volta_qpn_grouped_supported(std::int32_t k, std::int32_t t, const Nvf
 bool nvfp4_volta_qpn_grouped_precast_enabled() {
     // Read once: the grouped launch asks on the host path, twice a layer in eager mode.
     static const bool enabled = [] {
+        // Default on: measured -0.29 ms/round and byte-identical (R3 W9 + verify_numerics).
         const char* raw = std::getenv("NINFER_QPN_GROUPED_PRECAST");
-        return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
+        if (raw == nullptr || raw[0] == '\0') { return true; }
+        return std::strcmp(raw, "0") != 0 && std::strcmp(raw, "off") != 0;
     }();
     return enabled;
 }
@@ -254,8 +256,14 @@ bool nvfp4_volta_qpn_project_grouped(const __nv_bfloat16* x, const Nvfp4QpnPart*
 // NINFER_QPN_PAIR_GROUPED: on only when the knob names 1. The default is off -- this is the
 // same-binary A/B switch, and the caller's fallback is the two per-parent launches it runs today.
 bool nvfp4_volta_qpn_fp32_pair_enabled() {
-    const char* raw = std::getenv("NINFER_QPN_PAIR_GROUPED");
-    return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
+    // Default on: measured -0.25 ms/round and byte-identical (R3 W1 + verify_numerics).
+    // NINFER_QPN_PAIR_GROUPED=0 restores the two per-parent launches.
+    static const bool enabled = [] {
+        const char* raw = std::getenv("NINFER_QPN_PAIR_GROUPED");
+        if (raw == nullptr || raw[0] == '\0') { return true; }
+        return std::strcmp(raw, "0") != 0 && std::strcmp(raw, "off") != 0;
+    }();
+    return enabled;
 }
 
 bool nvfp4_volta_qpn_fp32_pair_supported(const Weight& first, const Weight& second,

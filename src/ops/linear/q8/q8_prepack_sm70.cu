@@ -56,7 +56,9 @@ enum class Q8PrepackScope { Off, Head, Mtp };
 Q8PrepackScope q8_prepack_scope() {
     static const Q8PrepackScope scope = [] {
         const char* raw = std::getenv("NINFER_Q8_PREPACK");
-        if (raw == nullptr || raw[0] == '\0') { return Q8PrepackScope::Off; }
+        // Default: the full measured scope (vocabulary shard + MTP projections), which is
+        // -0.24 + -0.31 ms/round and byte-identical (R3 W4/W7 + verify_numerics).
+        if (raw == nullptr || raw[0] == '\0') { return Q8PrepackScope::Mtp; }
         if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "off") == 0) {
             return Q8PrepackScope::Off;
         }
