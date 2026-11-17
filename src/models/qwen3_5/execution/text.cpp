@@ -6,6 +6,7 @@
 #include "models/qwen3_5/execution/ffn.h"
 #include "models/qwen3_5/execution/mtp.h"
 #include "models/qwen3_5/execution/mtp_parallel_fc.h"
+#include "models/qwen3_5/execution/mtp_stem_streams.h"
 
 #include "ops/linear/q8/q58_qpn_launch.h"
 #include "ops/linear/q8/q8_prepack_sm70.h"
@@ -501,9 +502,13 @@ void TextContext::mtp_forward_stem(const Tensor& ids, const Tensor& hidden,
                     (slot + 1U) % static_cast<std::uint32_t>(runtime.forward.front().slots());
                 // Every rank contracts a slice of the *same* packed input, so the whole image goes
                 // to all of them before any of them starts -- issued first, on the same stream the
-                // pack above wrote it on.
-                for (std::size_t rank = 1; rank < ranks; ++rank) {
-                    runtime.forward[rank - 1].send(fc_in.data, send_bytes, slot, s);
+                // pack above wrote it on, or on one side stream per peer so the three host-staged
+                // copies overlap (NINFER_MTP_STEM_STREAMS).
+                if (!mtp_stem_streams::fanout(runtime.forward, ranks, fc_in.data, send_bytes, slot,
+                                              s)) {
+                    for (std::size_t rank = 1; rank < ranks; ++rank) {
+                        runtime.forward[rank - 1].send(fc_in.data, send_bytes, slot, s);
+                    }
                 }
                 const std::size_t exchange_slot = tp.next_exchange;
                 tp.next_exchange ^= 1U;
@@ -578,6 +583,9 @@ void TextContext::mtp_forward_stem(const Tensor& ids, const Tensor& hidden,
                     for (std::size_t rank = 1; rank < ranks; ++rank) {
                         tp.joined[rank - 1].wait(s);
                     }
+                    // The fan-out's copies must land before this scope releases the packed input
+                    // they read; by now they are long done (they overlapped the slice GEMM).
+                    (void)mtp_stem_streams::join(s);
                     x               = outs[0];
                     mtp_stem_local_ = true;
                     k_shard_stem    = true;
@@ -619,8 +627,11 @@ void TextContext::mtp_forward_stem(const Tensor& ids, const Tensor& hidden,
                 const std::uint32_t slot = runtime.next_slot;
                 runtime.next_slot =
                     (slot + 1U) % static_cast<std::uint32_t>(runtime.forward.front().slots());
-                for (std::size_t rank = 1; rank < ranks; ++rank) {
-                    runtime.forward[rank - 1].send(fc_in.data, send_bytes, slot, s);
+                if (!mtp_stem_streams::fanout(runtime.forward, ranks, fc_in.data, send_bytes, slot,
+                                              s)) {
+                    for (std::size_t rank = 1; rank < ranks; ++rank) {
+                        runtime.forward[rank - 1].send(fc_in.data, send_bytes, slot, s);
+                    }
                 }
                 bool targets_ready = true;
                 for (std::size_t rank = 0; rank < ranks; ++rank) {
@@ -650,6 +661,7 @@ void TextContext::mtp_forward_stem(const Tensor& ids, const Tensor& hidden,
                         static_cast<std::int32_t>(rank));
                     project(source_plane, projection, target, work_, ctx_.stream);
                 }
+                (void)mtp_stem_streams::join(s);
                 if (targets_ready) {
                     x               = mtp_fc::stem_output(0, width, T);
                     mtp_stem_local_ = true;

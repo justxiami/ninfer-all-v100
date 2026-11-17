@@ -4,6 +4,7 @@
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/context.h"
 #include "models/qwen3_5/execution/linear.h"
+#include "models/qwen3_5/execution/mtp_stem_streams.h"
 #include "models/qwen3_5/execution/dspine_head.h"
 #include "models/qwen3_5/program/planning/graph_profiles.h"
 #include "ninfer/ops/candidate_selector.h"
@@ -175,6 +176,12 @@ make_stage_runtime(DeviceContext& device, const execution::Parameters& parameter
         for (std::size_t rank = 1; rank < stages; ++rank) {
             runtime->forward.emplace_back(device, 0, rank, residual);
         }
+        // NINFER_MTP_STEM_STREAMS: one side stream per peer for the MTP stem's fan-out, so its
+        // three host-staged copies overlap instead of queueing on rank 0's stream. Created here
+        // because a stream cannot be made inside the capture a decode round runs under; see
+        // models/qwen3_5/execution/mtp_stem_streams.h.
+        (void)execution::mtp_stem_streams::create(device.rank(0).device,
+                                                 static_cast<std::size_t>(stages - 1));
         auto& tp  = runtime->tensor_parallel.emplace();
         tp.shares = text.tensor_shares;
         for (const TensorShare& share : tp.shares) {
