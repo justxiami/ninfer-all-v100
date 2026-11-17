@@ -1575,10 +1575,10 @@ void TextContext::project_head(const Tensor& hidden, const LinearParameters& who
         }
         return true;
     }();
-    if (nccl_head && !nccl_head_used_) {
-        // A communicator's first collective must not run inside a capture: a size class it has not
-        // met yet goes through NCCL's own host-side setup. The warm-up runs every shape once
-        // eagerly before it captures, so the flag is set long before the first graph launch.
+    if (nccl_head && !nccl_head_warmed_) {
+        // A communicator's first collective must not run inside a capture: a shape it has not met
+        // yet goes through NCCL's own host-side setup. A capture that reaches the head before any
+        // eager pass keeps the staged path (and one is warmed below, eagerly, when there is one).
         cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
         CUDA_CHECK(cudaStreamIsCapturing(entry, &capturing));
         if (capturing != cudaStreamCaptureStatusNone) { nccl_head = false; }
@@ -1607,6 +1607,49 @@ void TextContext::project_head(const Tensor& hidden, const LinearParameters& who
         const auto share_rows = static_cast<std::size_t>(rows_of(0));
         if (share_rows * ranks != static_cast<std::size_t>(logits.ne[0])) {
             throw std::logic_error("a NCCL head gather needs a column no longer than the ranks' sum");
+        }
+        // NINFER_TP_NCCL_HEAD: NCCL sets a (datatype, count) pair up on the host the first time it
+        // meets one, which a capture cannot run. The warm-up's eager pass covers the shapes it
+        // runs itself, but a head it reaches only inside a capture -- the draft head's BF16 column,
+        // say -- would fault there, so warm every head this context declares on the first eager
+        // call, through the buffers this call already holds.
+        if (nccl_head && !nccl_head_warmed_) {
+            const std::size_t gathered_bytes = static_cast<std::size_t>(logits.ne[0]) * value;
+            const auto warm = [&](const HeadShares* head_shares, std::size_t element) {
+                if (head_shares == nullptr || !head_shares->divided()) { return; }
+                const std::size_t share =
+                    static_cast<std::size_t>(head_shares->rows[1] - head_shares->rows[0]);
+                const std::size_t sent = share * element;
+                const std::size_t received = sent * ranks;
+                if (share == 0 || sent > own.bytes() || received > gathered_bytes) { return; }
+                for (std::size_t rank = 1; rank < ranks; ++rank) {
+                    if (static_cast<std::size_t>(head_shares->rows[rank + 1] -
+                                                 head_shares->rows[rank]) != share ||
+                        sent > parts[rank].bytes() || received > scratch[rank].bytes()) {
+                        return;
+                    }
+                }
+                const auto elements = static_cast<std::int64_t>(share);
+                const auto width    = static_cast<std::int64_t>(element);
+                for (std::size_t rank = 1; rank < ranks; ++rank) {
+                    ScopedDeviceRank device_guard(ctx_, rank);
+                    ScopedArenaRank arena_guard(work_, rank);
+                    tp.exchange->nccl_gather(rank, parts[rank].data, scratch[rank].data, elements,
+                                             width, ctx_.stream);
+                }
+                tp.exchange->nccl_gather(0, own.data, logits.data, elements, width, entry);
+            };
+            warm(shares, value);
+            if (proposal_head_ != nullptr && proposal_head_shares_ != nullptr) {
+                warm(proposal_head_shares_, fp32_proposal_logits(*proposal_head_) ? sizeof(float)
+                                                                                 : sizeof(std::uint16_t));
+            }
+            if (mtp_ != nullptr) {
+                warm(&mtp_->output_head_shares, fp32_proposal_logits(mtp_->output_head)
+                                                    ? sizeof(float)
+                                                    : sizeof(std::uint16_t));
+            }
+            nccl_head_warmed_ = true;
         }
         for (std::int32_t column = 0; column < columns; ++column) {
             const auto offset = static_cast<std::size_t>(column) * row_bytes;

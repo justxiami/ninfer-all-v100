@@ -581,6 +581,9 @@ private:
     // NINFER_TP_NCCL_HEAD: the first collective ran eagerly, so a capture never meets a size class
     // NCCL has yet to set up on its host side.
     bool nccl_head_used_ = false;
+    // NINFER_TP_NCCL_HEAD: every head the model declares has been warmed eagerly, so a capture
+    // never meets a (datatype, count) pair NCCL has to set up on the host.
+    bool nccl_head_warmed_ = false;
     // NINFER_TP_PEER_HEAD: where every rank's rows of a divided head go, [rank * slots + slot],
     // in rank 0's device memory (see peer_head_shard), and the device each was allocated on.
     std::vector<void*> peer_head_;
