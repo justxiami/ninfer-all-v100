@@ -96,4 +96,14 @@ void v100_qpn_q48_project(const __nv_bfloat16* x, const Weight& w, void* out, bo
                           bool accumulate, std::int32_t n, std::int32_t k, std::int32_t t,
                           cudaStream_t stream);
 
+// NINFER_MTP_FC_KSHARD: one rank's contiguous slice of the contracted axis, as an FP32 partial.
+// `k_begin` is where the slice starts (a multiple of the Q8 group of 32), `k` its length and `x_k`
+// the activation's own row stride -- the whole axis, so a row's slice sits at
+// `x + row * x_k + k_begin`. The weight, the scale plane and the code plane keep their whole-axis
+// pitches (`padded_shape` is the weight's own), so this contracts exactly the k the whole-axis GEMM
+// would and only the loop's bounds move. The caller reduces the partials.
+void v100_qpn_q48_project_k_shard(const __nv_bfloat16* x, const Weight& w, float* out,
+                                  std::int32_t n, std::int32_t k, std::int32_t k_begin,
+                                  std::int32_t x_k, std::int32_t t, cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

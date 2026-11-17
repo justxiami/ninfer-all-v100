@@ -89,7 +89,13 @@ template <int kTiles, int kBlk, class OutputPolicy>
 __global__ __launch_bounds__(Q8VoltaQpnSchedule::kThreads, 8) void q8_volta_qpn_gemm_kernel(
     const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
     const __nv_bfloat16* __restrict__ x, int n, int k, int t, int padded_groups, int panel_shift,
-    OutputPolicy output, const Q8QpnGroupList group_list = Q8QpnGroupList{}) {
+    OutputPolicy output, const Q8QpnGroupList group_list = Q8QpnGroupList{},
+    // NINFER_MTP_FC_KSHARD: `k` may be one contiguous slice of the contracted axis, starting at
+    // `k_begin` (in values, a multiple of the group) of a plane whose activation row stride is
+    // `x_k`. Both default to the whole axis (k_begin 0, x_k 0 == k), which is the previous
+    // addressing to the byte: `padded_groups` above is already the full plane's, so the weight's
+    // row pitch, the scale plane's and the code plane's never move.
+    int k_begin = 0, int x_k = 0) {
     using S = Q8VoltaQpnSchedule;
     constexpr int kGroupK = Q8RowSplitStorage::kGroupK;
     constexpr int kCodeB  = Q8RowSplitStorage::kCodeBytesPerGroup;
@@ -123,10 +129,13 @@ __global__ __launch_bounds__(Q8VoltaQpnSchedule::kThreads, 8) void q8_volta_qpn_
     const int col  = part_block * S::kColsPerCta + qp * 8 + r;
     const int good = col < n;
 
-    const int groups = k / kGroupK;
+    const int groups = k / kGroupK;                 // this launch's slice, in groups
+    const int goff   = k_begin / kGroupK;           // where the slice starts in the plane
     const int gq     = groups / S::kWarps;
-    const int g0     = warp * gq;
-    const int gend   = (warp == S::kWarps - 1) ? groups : g0 + gq;
+    const int g0     = warp * gq + goff;
+    const int gend   = (warp == S::kWarps - 1) ? groups + goff : g0 + gq;
+    // The activation's row stride: the slice's own k only when it is the whole axis.
+    const int x_stride = x_k > 0 ? x_k : k;
 
     // Row pitch, written as sm70_small.cuh's RowSplitView::record formula so the Q8/Q4 SIMT route's
     // addressing and this one cannot drift. RowSplit (`panel_shift` 0) is the plain row-major form:
@@ -230,7 +239,8 @@ __global__ __launch_bounds__(Q8VoltaQpnSchedule::kThreads, 8) void q8_volta_qpn_
                     const int row = tile * S::kRowsPerTile + r;
                     half2 a[4];
                     if (row < t) {
-                        const __nv_bfloat16* xrow = x + static_cast<std::int64_t>(row) * k + kbase;
+                        const __nv_bfloat16* xrow =
+                            x + static_cast<std::int64_t>(row) * x_stride + kbase;
                         const uint4 raw           = *reinterpret_cast<const uint4*>(xrow);
                         const auto* src           = reinterpret_cast<const __nv_bfloat16*>(&raw);
                         __half tmp[8];

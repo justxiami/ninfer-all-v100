@@ -6,6 +6,8 @@
 #include "models/qwen3_5/execution/ffn.h"
 #include "models/qwen3_5/execution/mtp.h"
 #include "models/qwen3_5/execution/mtp_parallel_fc.h"
+
+#include "ops/linear/q8/q58_qpn_launch.h"
 #include "models/qwen3_5/execution/workspace.h"
 
 #include "core/nvtx.h"
@@ -458,14 +460,126 @@ void TextContext::mtp_forward_stem(const Tensor& ids, const Tensor& hidden,
 
     x             = roots.residual;
     mtp_stem_local_ = false;
+    // NINFER_MTP_FC_KSHARD: every rank contracts one contiguous slice of the fc's contracted axis
+    // and the slices meet in one tensor-parallel exchange, whose reduce stores their sum in every
+    // rank's BF16 stem plane. The stem's ~186 us GEMM becomes a quarter of itself plus a ~20 us
+    // exchange, and the 55.7 MB weight read per draft step becomes 13.9 MB -- this is the fork's
+    // k-split, and it is the one arm here that changes the arithmetic (four FP32 accumulations
+    // summed in rank order instead of one over the whole axis), so it is a numerics decision and
+    // off by default. The preconditions are the per-rank-copy arm's: the packed input is broadcast
+    // to every rank before any of them starts, and every rank must hold the weight (published
+    // once, at first use, by execution/mtp_parallel_fc.h).
+    bool k_shard_stem = false;
+    if (mtp_fc::kshard_requested() && input_embeddings == nullptr && T > 0 &&
+        T <= mtp_fc::kMaxColumns && stage_runtime_ != nullptr &&
+        stage_runtime_->tensor_parallel.has_value()) {
+        StageRuntime& runtime      = *stage_runtime_;
+        auto& tp                   = *runtime.tensor_parallel;
+        const std::size_t ranks    = runtime.forward.size() + 1;
+        const std::int32_t width   = dimension(config_.hidden_size);
+        const std::int32_t k_full  = 2 * width;
+        const std::int32_t slices  = static_cast<std::int32_t>(ranks);
+        const std::int32_t k_slice = k_full / slices;
+        if (tp.exchange != nullptr && ranks >= 2 && ranks <= mtp_fc::kRanks &&
+            k_full % slices == 0 && k_slice % 32 == 0 && tp.shares.size() == ranks &&
+            mtp_->rank_attention.size() == ranks) {
+            TensorParallelExchange& exchange = *tp.exchange;
+            if (!mtp_fc::published) {
+                cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+                CUDA_CHECK(cudaStreamIsCapturing(s, &capture));
+                if (capture == cudaStreamCaptureStatusNone) {
+                    (void)mtp_fc::publish(mtp_->input_projection.weight, ctx_.device_ids(), width);
+                }
+            }
+            const std::size_t send_bytes = static_cast<std::size_t>(k_full) *
+                                           static_cast<std::size_t>(T) * sizeof(std::uint16_t);
+            if (mtp_fc::active() && mtp_fc::active_ranks() == static_cast<std::int32_t>(ranks) &&
+                send_bytes <= runtime.forward.front().slot_bytes()) {
+                const std::uint32_t slot = runtime.next_slot;
+                runtime.next_slot =
+                    (slot + 1U) % static_cast<std::uint32_t>(runtime.forward.front().slots());
+                // Every rank contracts a slice of the *same* packed input, so the whole image goes
+                // to all of them before any of them starts -- issued first, on the same stream the
+                // pack above wrote it on.
+                for (std::size_t rank = 1; rank < ranks; ++rank) {
+                    runtime.forward[rank - 1].send(fc_in.data, send_bytes, slot, s);
+                }
+                const std::size_t exchange_slot = tp.next_exchange;
+                tp.next_exchange ^= 1U;
+                const std::int64_t values = static_cast<std::int64_t>(width) * T;
+                std::vector<Tensor> outs(ranks);
+                std::vector<WorkspaceArena::Scope> rank_scopes;
+                rank_scopes.reserve(ranks - 1);
+                bool slices_ready = true;
+                const auto on_rank = [&](std::size_t rank, const auto& step) {
+                    std::optional<ScopedDeviceRank> device_guard;
+                    std::optional<ScopedArenaRank> arena_guard;
+                    if (rank != 0) {
+                        device_guard.emplace(ctx_, rank);
+                        arena_guard.emplace(work_, rank);
+                    }
+                    step();
+                };
+                for (std::size_t rank = 0; rank < ranks && slices_ready; ++rank) {
+                    on_rank(rank, [&] {
+                        if (rank != 0) { rank_scopes.push_back(work_.scope()); }
+                        outs[rank] = mtp_fc::stem_output(static_cast<std::int32_t>(rank), width, T);
+                        if (outs[rank].data == nullptr) {
+                            slices_ready = false;
+                            return;
+                        }
+                        Tensor source_plane = fc_in;
+                        if (rank != 0) {
+                            source_plane = work_.alloc(DType::BF16, {k_full, T});
+                            runtime.forward[rank - 1].recv(source_plane.data, send_bytes, slot,
+                                                           ctx_.stream);
+                        }
+                        Tensor partial(exchange.partial(rank, exchange_slot), DType::FP32,
+                                       {width, T});
+                        ops::detail::v100_qpn_q48_project_k_shard(
+                            static_cast<const __nv_bfloat16*>(source_plane.data),
+                            *mtp_fc::weight_for_rank(static_cast<std::int32_t>(rank)), partial.data,
+                            width, k_slice, k_slice * static_cast<std::int32_t>(rank), k_full, T,
+                            ctx_.stream);
+                        exchange.publish(rank, exchange_slot,
+                                         static_cast<std::size_t>(values) * sizeof(float),
+                                         outs[rank].data, ctx_.stream,
+                                         TensorParallelSum::StoreBf16);
+                    });
+                }
+                if (slices_ready) {
+                    for (std::size_t rank = 0; rank < ranks; ++rank) {
+                        on_rank(rank, [&] {
+                            exchange.reduce(rank, exchange_slot, outs[rank].data, values, ranks,
+                                            ctx_.stream, TensorParallelSum::StoreBf16);
+                        });
+                    }
+                    for (std::size_t rank = 0; rank < ranks; ++rank) {
+                        on_rank(rank, [&] {
+                            exchange.complete(rank, exchange_slot, outs[rank].data, values,
+                                              ctx_.stream, TensorParallelSum::StoreBf16);
+                            if (rank != 0) { tp.joined[rank - 1].record(ctx_.stream); }
+                        });
+                    }
+                    for (std::size_t rank = 1; rank < ranks; ++rank) {
+                        tp.joined[rank - 1].wait(s);
+                    }
+                    x               = outs[0];
+                    mtp_stem_local_ = true;
+                    k_shard_stem    = true;
+                }
+            }
+        }
+    }
     // NINFER_MTP_FC_PARALLEL: rank 0 keeps the half of the stem that needs the token embedding
     // table and broadcasts the packed input; every rank then runs the fc GEMM with its own copy of
     // the weight, so the three peers' GEMMs overlap the broadcast instead of waiting behind rank
     // 0's (see execution/mtp_parallel_fc.h for the measurement and why it is bit-identical).
     // The broadcast is issued BEFORE this rank's own GEMM: done after it, the peers would still
     // wait for the whole 186 us and the change would be worth nothing.
-    if (mtp_fc::requested() && input_embeddings == nullptr && T > 0 && T <= mtp_fc::kMaxColumns &&
-        stage_runtime_ != nullptr && stage_runtime_->tensor_parallel.has_value()) {
+    if (!k_shard_stem && mtp_fc::requested() && input_embeddings == nullptr && T > 0 &&
+        T <= mtp_fc::kMaxColumns && stage_runtime_ != nullptr &&
+        stage_runtime_->tensor_parallel.has_value()) {
         StageRuntime& runtime    = *stage_runtime_;
         auto& tp                 = *runtime.tensor_parallel;
         const std::size_t ranks  = runtime.forward.size() + 1;

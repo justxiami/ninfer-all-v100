@@ -47,6 +47,10 @@ struct Q48Planes {
     std::int32_t tokens           = 0; // t: the A-tile column count
     std::int32_t groups_per_row   = 0; // padded k / the format's group size
     std::int32_t panel_shift      = 0; // row_split_panel_shift(w.layout): 0 for row-major planes
+    // NINFER_MTP_FC_KSHARD: the slice this launch contracts, and the whole axis's row stride.
+    // Both 0 is the whole axis, i.e. every pre-existing caller.
+    std::int32_t k_begin          = 0;
+    std::int32_t x_k              = 0;
 };
 
 template <class OutputPolicy>
@@ -56,7 +60,8 @@ void launch_q8_arm(const Q48Planes& p, OutputPolicy output, cudaStream_t stream)
     q8_volta_qpn_gemm_kernel<1, kQpnGroupBlock, OutputPolicy>
         <<<grid, Q8VoltaQpnSchedule::kThreads, 0, stream>>>(p.codes, p.scales, p.x, p.rows, p.k,
                                                             p.tokens, p.groups_per_row,
-                                                            p.panel_shift, output);
+                                                            p.panel_shift, output, Q8QpnGroupList{},
+                                                            p.k_begin, p.x_k);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -196,6 +201,39 @@ void v100_qpn_q48_project(const __nv_bfloat16* x, const Weight& w, void* out, bo
             launch_q4_arm(p, VoltaQpnBf16Output{plane, n}, stream);
         }
     }
+}
+
+void v100_qpn_q48_project_k_shard(const __nv_bfloat16* x, const Weight& w, float* out,
+                                  std::int32_t n, std::int32_t k, std::int32_t k_begin,
+                                  std::int32_t x_k, std::int32_t t, cudaStream_t stream) {
+    // The plane's geometry is the weight's; the slice is the caller's, and every one of its
+    // coordinates is checked against the plane it will index.
+    if (x == nullptr || out == nullptr) {
+        throw std::invalid_argument("q48 QPN k-slice: a null plane");
+    }
+    if (n != w.n || k <= 0) { throw std::invalid_argument("q48 QPN k-slice: bad geometry"); }
+    if (w.qtype != QType::Q8_G32_FP16) {
+        throw std::invalid_argument("q48 QPN k-slice: this entry serves the Q8 plane");
+    }
+    const std::int32_t group = Q8RowSplitStorage::kGroupK;
+    if (k_begin < 0 || k_begin % group != 0 || k_begin + k > w.k || x_k < k_begin + k) {
+        throw std::invalid_argument("q48 QPN k-slice: the slice does not tile the contracted axis");
+    }
+    if (!v100_qpn_q48_supported(w, t)) {
+        throw std::invalid_argument("q48 QPN k-slice: weight format, layout or width not supported");
+    }
+    Q48Planes p;
+    p.codes          = static_cast<const std::uint8_t*>(w.qdata);
+    p.scales         = static_cast<const std::uint8_t*>(w.scales);
+    p.x              = x;
+    p.rows           = n;
+    p.k              = k;
+    p.tokens         = t;
+    p.groups_per_row = w.padded_shape[1] / group;
+    p.panel_shift    = row_split_panel_shift(w.layout);
+    p.k_begin        = k_begin;
+    p.x_k            = x_k;
+    launch_q8_arm(p, VoltaQpnFp32Output{out, n}, stream);
 }
 
 bool v100_qpn_q48_project_grouped(const __nv_bfloat16* x, const Q8QpnPart* parts,

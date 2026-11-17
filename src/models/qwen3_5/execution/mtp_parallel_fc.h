@@ -54,8 +54,22 @@ inline constexpr std::size_t kRanks = 8;
 // is 15 at most). The per-rank stem buffer is sized once for this and reused.
 inline constexpr std::int32_t kMaxColumns = 16;
 
+// NINFER_MTP_FC_KSHARD: the stem's fc contracts one rank's slice of k per rank instead of the
+// whole axis on one (execution/text.cpp). That arm needs the same per-rank copy of the weight, so
+// this switch implies the replication below; the replication's own switch is unchanged and still
+// off by default on its own (it measured no gain: the broadcast does not overlap the GEMM).
+inline bool kshard_requested() {
+    static const bool on = [] {
+        const char* raw = std::getenv("NINFER_MTP_FC_KSHARD");
+        return raw != nullptr && raw[0] != '\0' && std::strcmp(raw, "0") != 0 &&
+               std::strcmp(raw, "off") != 0;
+    }();
+    return on;
+}
+
 inline bool requested() {
     static const bool on = [] {
+        if (kshard_requested()) { return true; }
         const char* raw = std::getenv("NINFER_MTP_FC_PARALLEL");
         return raw != nullptr && raw[0] != '\0' && std::strcmp(raw, "0") != 0 &&
                std::strcmp(raw, "off") != 0;
