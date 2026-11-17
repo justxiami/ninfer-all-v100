@@ -55,17 +55,29 @@ void mtp_split_attn_in(const Tensor& attn_in, Tensor& q, Tensor& k, Tensor& gate
     require_bf16_contiguous_nonnull(v, op, "v");
     const std::int32_t tokens = attn_in.ne[1];
     if (tokens <= 0) { throw std::invalid_argument("mtp_split_attn_in: T must be positive"); }
-    require_shape(attn_in, 14336, tokens, op, "attn_in");
-    if (q.ne[0] != 256 || q.ne[1] != 24 || q.ne[2] != tokens || q.ne[3] != 1) {
+    // Registered row geometries: the tp1 bank [14336,T] with 24 query/gate and 4 key/value heads,
+    // and its tp2 [7168] and tp4 [3584] shards with 12|2 and 6|1 -- see kMtpAttnRowsTp2 /
+    // kMtpAttnRowsTp4 in ops/kernel/mtp_pack.cuh for how the same map scales down (the constants
+    // are not included here: that header is device code). A tensor-
+    // parallel rank projects its own heads' rows, so the destination head counts are the bank's
+    // row count over the per-head width.
+    const std::int32_t rows     = attn_in.ne[0];
+    const std::int32_t q_heads  = rows == 3584 ? 6 : rows == 7168 ? 12 : rows == 14336 ? 24 : 0;
+    const std::int32_t kv_heads = rows == 3584 ? 1 : rows == 7168 ? 2 : rows == 14336 ? 4 : 0;
+    if (q_heads == 0) {
+        throw std::invalid_argument("mtp_split_attn_in: invalid shape for attn_in");
+    }
+    require_shape(attn_in, rows, tokens, op, "attn_in");
+    if (q.ne[0] != 256 || q.ne[1] != q_heads || q.ne[2] != tokens || q.ne[3] != 1) {
         throw std::invalid_argument("mtp_split_attn_in: invalid shape for q");
     }
-    if (k.ne[0] != 256 || k.ne[1] != 4 || k.ne[2] != tokens || k.ne[3] != 1) {
+    if (k.ne[0] != 256 || k.ne[1] != kv_heads || k.ne[2] != tokens || k.ne[3] != 1) {
         throw std::invalid_argument("mtp_split_attn_in: invalid shape for k");
     }
-    if (gate.ne[0] != 256 || gate.ne[1] != 24 || gate.ne[2] != tokens || gate.ne[3] != 1) {
+    if (gate.ne[0] != 256 || gate.ne[1] != q_heads || gate.ne[2] != tokens || gate.ne[3] != 1) {
         throw std::invalid_argument("mtp_split_attn_in: invalid shape for gate");
     }
-    if (v.ne[0] != 256 || v.ne[1] != 4 || v.ne[2] != tokens || v.ne[3] != 1) {
+    if (v.ne[0] != 256 || v.ne[1] != kv_heads || v.ne[2] != tokens || v.ne[3] != 1) {
         throw std::invalid_argument("mtp_split_attn_in: invalid shape for v");
     }
 
