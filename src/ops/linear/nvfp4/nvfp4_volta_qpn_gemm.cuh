@@ -169,7 +169,7 @@ __device__ __forceinline__ void nvfp4_qpn_group_rebind(OutputPolicy& output, voi
                                                        std::int32_t rows) {
     if constexpr (std::is_same_v<OutputPolicy, Nvfp4ContiguousOutput> ||
                   std::is_same_v<OutputPolicy, Nvfp4Fp32ContiguousOutput>) {
-        output.data = static_cast<std::remove_pointer_t<decltype(output.data)>>(data);
+        output.data = static_cast<decltype(output.data)>(data);
         output.rows = rows;
     }
 }
