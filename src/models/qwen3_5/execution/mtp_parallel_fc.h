@@ -59,10 +59,13 @@ inline constexpr std::int32_t kMaxColumns = 16;
 // this switch implies the replication below; the replication's own switch is unchanged and still
 // off by default on its own (it measured no gain: the broadcast does not overlap the GEMM).
 inline bool kshard_requested() {
+    // Default on: measured -0.21 ms/round and byte-identical (R3 W16/W18 + verify_numerics; the
+    // BF16 stem plane absorbs the FP32 association difference of the four k-slices).
+    // NINFER_MTP_FC_KSHARD=0 restores the rank-0-only projection.
     static const bool on = [] {
         const char* raw = std::getenv("NINFER_MTP_FC_KSHARD");
-        return raw != nullptr && raw[0] != '\0' && std::strcmp(raw, "0") != 0 &&
-               std::strcmp(raw, "off") != 0;
+        if (raw == nullptr || raw[0] == '\0') { return true; }
+        return std::strcmp(raw, "0") != 0 && std::strcmp(raw, "off") != 0;
     }();
     return on;
 }
