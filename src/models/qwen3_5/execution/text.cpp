@@ -1600,8 +1600,14 @@ void TextContext::project_head(const Tensor& hidden, const LinearParameters& who
         auto scope = work_.scope();
         Tensor own = work_.alloc(logits.dtype, {rows_of(0), columns});
         project(hidden, shares->shares[0], own, work_, entry);
-        const auto row_bytes   = static_cast<std::size_t>(rows_of(0)) * value;
-        const auto rows_total  = static_cast<std::size_t>(logits.ne[0]);
+        const auto row_bytes  = static_cast<std::size_t>(rows_of(0)) * value;
+        // AllGather's count is one rank's share: every rank contributes `share_rows` elements of
+        // the column and receives all ranks' (the column's own length), rank r's starting at
+        // r * share_rows -- which is the row range the staged `place` copies put there.
+        const auto share_rows = static_cast<std::size_t>(rows_of(0));
+        if (share_rows * ranks != static_cast<std::size_t>(logits.ne[0])) {
+            throw std::logic_error("a NCCL head gather needs a column no longer than the ranks' sum");
+        }
         for (std::int32_t column = 0; column < columns; ++column) {
             const auto offset = static_cast<std::size_t>(column) * row_bytes;
             for (std::size_t rank = 1; rank < ranks; ++rank) {
@@ -1609,13 +1615,13 @@ void TextContext::project_head(const Tensor& hidden, const LinearParameters& who
                 ScopedArenaRank arena_guard(work_, rank);
                 tp.exchange->nccl_gather(
                     rank, static_cast<const std::byte*>(parts[rank].data) + offset,
-                    scratch[rank].data, rows_total, value, ctx_.stream);
+                    scratch[rank].data, share_rows, value, ctx_.stream);
             }
             tp.exchange->nccl_gather(
                 0, static_cast<const std::byte*>(own.data) + offset,
                 static_cast<std::byte*>(logits.data) + static_cast<std::size_t>(column) *
                                                            static_cast<std::size_t>(logits.nb[1]),
-                rows_total, value, entry);
+                share_rows, value, entry);
         }
         // The pass still ends joined: each rank's stream is handed back to rank 0 once its last
         // gather is on it.
@@ -1630,7 +1636,8 @@ void TextContext::project_head(const Tensor& hidden, const LinearParameters& who
             std::fprintf(stderr,
                          "ninfer: divided head gathered over NCCL (NINFER_TP_NCCL_HEAD): %zu ranks, "
                          "%d columns of %d rows per share (%zu B a column)\n",
-                         ranks, columns, rows_of(0), rows_total * value);
+                         ranks, columns, rows_of(0),
+                         static_cast<std::size_t>(logits.ne[0]) * value);
         }
         return;
     }
