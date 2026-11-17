@@ -76,6 +76,12 @@ std::size_t nvfp4_linear_workspace_capacity_bytes(std::int32_t n, std::int32_t k
 
 void nvfp4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
                     WorkspaceArena* workspace, cudaStream_t stream) {
+    if (weight.layout == QuantLayout::VoltaQpnPrepacked) {
+        // A load-time prepacked weight (NINFER_QPN_PREPACK) is readable only by the packed QPN
+        // kernel; reaching a native NVFP4 route means the caller asked for a path that would read
+        // permuted bytes. Refuse instead of returning wrong numbers.
+        throw std::invalid_argument("nvfp4 linear: a QPN-prepacked weight reached a native route");
+    }
     validate_nvfp4_weight(weight, "nvfp4 linear");
     if (x.ne[1] <= 0) throw std::invalid_argument("nvfp4 linear: T must be positive");
     if (!valid_linear_policy(policy))

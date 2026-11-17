@@ -471,6 +471,12 @@ const RankContext& DeviceContext::rank(std::size_t index) const {
     return endpoints_[index];
 }
 
+RankView DeviceContext::rank_view(std::size_t index) const {
+    const RankContext& endpoint = rank(index);
+    return RankView{index,         endpoint.device,    endpoint.stream,
+                    endpoint.transfer_stream, endpoint.vision_stream, endpoint.fence};
+}
+
 bool DeviceContext::same_physical_device(std::size_t a, std::size_t b) const {
     return rank(a).device == rank(b).device;
 }
@@ -489,9 +495,19 @@ bool DeviceContext::enable_peer(const RankContext& from, const RankContext& to) 
         return false;
     };
     // A configuration that reports a mapping it cannot back is refused before any probe touches
-    // it: probing a broken mailbox mapping writes to arbitrary memory.
+    // it: probing a broken mailbox mapping writes to arbitrary memory. NINFER_FORCE_P2P=1 skips
+    // this preflight and lets the real probe (a peer store/load round-trip) decide -- the same
+    // opt-in the local V100 fork uses (NINFER_FORCE_DIRECT_P2P) on its NVLink-direct TP path.
     const std::string refusal = peer_preflight_refusal(peer_facts(from), peer_facts(to));
-    if (!refusal.empty()) { return refuse(refusal); }
+    if (!refusal.empty()) {
+        if (std::getenv("NINFER_FORCE_P2P") != nullptr) {
+            peer_notes_.push_back("CUDA device " + std::to_string(from.device) + " -> " +
+                                  std::to_string(to.device) + ": IOMMU preflight '" + refusal +
+                                  "' skipped (NINFER_FORCE_P2P=1); real probe decides");
+        } else {
+            return refuse(refusal);
+        }
+    }
     DeviceBinding bind(from.device);
     err = cudaDeviceEnablePeerAccess(to.device, 0);
     if (err != cudaSuccess && err != cudaErrorPeerAccessAlreadyEnabled) {

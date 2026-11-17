@@ -388,8 +388,57 @@ function(ninfer_stamp_build_id target)
   target_include_directories(${target} PRIVATE ${CMAKE_BINARY_DIR}/generated)
 endfunction()
 
+# --- NCCL (the tensor-parallel reduce's NCCL branch, NINFER_TP_NCCL=1) --------
+# The exchange's own reduce waits on cross-device publish events; src/core/tp_nccl.cu offers a NCCL
+# all-reduce as the alternative the experiment measures against, and src/core/tp_nccl.h compiles
+# inline stubs where NCCL is absent, so a build without it still configures and runs (the branch
+# then reports why it is unavailable). Point NINFER_NCCL_ROOT at a prefix holding include/nccl.h
+# and lib/libnccl.so*, or set the two cache variables directly.
+if(NOT DEFINED NINFER_NCCL_ROOT)
+  set(NINFER_NCCL_ROOT "$ENV{HOME}/work/lib/nccl-2.27.5"
+      CACHE PATH "Prefix containing NCCL's include/ and lib/")
+endif()
+find_path(NINFER_NCCL_INCLUDE_DIR nccl.h HINTS "${NINFER_NCCL_ROOT}/include" NO_DEFAULT_PATH)
+# A package can ship libnccl.so.2 with no libnccl.so symlink, and find_library decorates a name that
+# carries a version suffix (it would look for "libnccl.so.2.so"), so the versioned file is named by
+# absolute path. An empty value is the only one overwritten, so -DNINFER_NCCL_LIBRARY=... still wins.
+if(NOT NINFER_NCCL_LIBRARY OR NINFER_NCCL_LIBRARY MATCHES "-NOTFOUND$")
+  foreach(_ninfer_nccl_candidate
+          "${NINFER_NCCL_ROOT}/lib/libnccl.so"
+          "${NINFER_NCCL_ROOT}/lib/libnccl.so.2")
+    if(EXISTS "${_ninfer_nccl_candidate}")
+      set(NINFER_NCCL_LIBRARY "${_ninfer_nccl_candidate}" CACHE FILEPATH
+          "NCCL library (libnccl.so*)" FORCE)
+      break()
+    endif()
+  endforeach()
+endif()
+if(NOT NINFER_NCCL_LIBRARY OR NINFER_NCCL_LIBRARY MATCHES "-NOTFOUND$")
+  find_library(NINFER_NCCL_LIBRARY NAMES nccl)   # a system NCCL with the usual symlink
+endif()
+if(NINFER_NCCL_INCLUDE_DIR AND NINFER_NCCL_LIBRARY)
+  set(NINFER_HAVE_NCCL ON)
+  message(STATUS "NCCL: ${NINFER_NCCL_LIBRARY} (the NINFER_TP_NCCL reduce)")
+else()
+  set(NINFER_HAVE_NCCL OFF)
+  message(STATUS "NCCL: not found under NINFER_NCCL_ROOT='${NINFER_NCCL_ROOT}'; "
+                 "NINFER_TP_NCCL will report that the NCCL reduce is unavailable")
+endif()
+
 # --- Subdirectories ----------------------------------------------------------
+if(NINFER_HAVE_NCCL)
+  # Before the targets exist: tp_nccl.h selects its real declarations over the inline stubs.
+  add_compile_definitions(NINFER_HAVE_NCCL=1)
+endif()
 add_subdirectory(src)
+if(NINFER_HAVE_NCCL AND TARGET ninfer_core_device)
+  # tp_nccl.cu sits with the exchange it serves (both in ninfer_core_device's archive). Registering
+  # it here, instead of in src/core/CMakeLists.txt, keeps every NCCL-specific line in this file.
+  target_sources(ninfer_core_device PRIVATE ${PROJECT_SOURCE_DIR}/src/core/tp_nccl.cu)
+  target_include_directories(ninfer_core_device PRIVATE ${NINFER_NCCL_INCLUDE_DIR})
+  # PUBLIC so ninfer_core, the engine and every executable inherit the link requirement.
+  target_link_libraries(ninfer_core_device PUBLIC ${NINFER_NCCL_LIBRARY})
+endif()
 if(NINFER_BUILD_APPS)
   add_subdirectory(apps)
   add_subdirectory(tools)

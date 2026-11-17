@@ -2,10 +2,16 @@
 #include "models/qwen3_5/execution/rotation.h"
 #include "core/qtype.h"
 
+#include "core/device.h"
+#include "core/device_launch.h"
 #include "core/weight_view.h"
+#include "ops/linear/nvfp4/nvfp4_prepack_sm70.h"
 
 #include <array>
+#include <cstdlib>
 #include <limits>
+#include <mutex>
+#include <set>
 #include <type_traits>
 #include <stdexcept>
 #include <string>
@@ -21,6 +27,55 @@ auto with_context(const std::string& context, Function&& function) {
     } catch (const std::invalid_argument& error) {
         throw std::invalid_argument(context + ": " + error.what());
     }
+}
+
+// NINFER_QPN_PREPACK=1 permutes an NVFP4 weight into the QPN decode GEMM's fragment order at load
+// (docs/qpn_prepack_2026-11-16.md). Off by default: the packed order is unreadable by every other
+// route, so it is only applied to a weight whose every consumer is the QPN route.
+bool qpn_prepack_enabled() {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("NINFER_QPN_PREPACK");
+        return raw != nullptr && raw[0] != '\0' && std::strtol(raw, nullptr, 10) != 0;
+    }();
+    return enabled;
+}
+
+// Objects already permuted in this process, by their packed planes' device addresses. Two
+// LinearParameters may name one device object; the second must not pack the already-packed bytes.
+std::mutex qpn_prepack_mutex;
+std::set<std::pair<const void*, const void*>> qpn_prepacked;
+
+// In-place load-time permute of one built linear weight, when NINFER_QPN_PREPACK names it.
+//
+// Only a weight that *is* its device object (`is_complete_weight`) is eligible: a view into a
+// parent that other parameters also read would permute bytes those readers address natively. The
+// loader only calls this for the plain Linear weights it builds -- the attention/GDN output
+// projections, the FFN down projection and the heads -- which the sm70 route serves through the
+// QPN kernel at every width once packed. SwiGLU parents (gate/up) and the fused multi-destination
+// input projections are never packed: their routes read the native order and would be served
+// permuted bytes.
+void prepack_qpn_weight(Weight& weight, const WeightView& view) {
+    if (!qpn_prepack_enabled() || !is_complete_weight(view)) { return; }
+    if (!ops::detail::nvfp4_prepack_qpn_supported(weight)) { return; }
+    const std::pair<const void*, const void*> key{weight.qdata, weight.scales};
+    {
+        std::lock_guard<std::mutex> lock(qpn_prepack_mutex);
+        if (qpn_prepacked.count(key) != 0) {
+            // Another LinearParameters already packed these bytes (its own layout was reset by the
+            // second prepare, since the parent's geometry still says BlockScaleK16M128x4).
+            weight.layout = QuantLayout::VoltaQpnPrepacked;
+            return;
+        }
+    }
+    // The bytes live on one rank's device and the artifact's upload finished before parameters are
+    // built; bind that device, let its uploads drain and permute on its default stream.
+    const int device = memory_device(weight.qdata);
+    if (device < 0) { return; }
+    DeviceBinding binding(device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    ops::detail::nvfp4_prepack_qpn_sm70(weight, nullptr);
+    std::lock_guard<std::mutex> lock(qpn_prepack_mutex);
+    qpn_prepacked.insert(key);
 }
 
 class Prepare {
@@ -165,13 +220,21 @@ public:
     }
 
     LinearParameters linear(WeightId id) const {
-        return with_context(model_.weight(id).name,
-                            [&] { return ops::prepare_linear_weight(model_.input(id)); });
+        return with_context(model_.weight(id).name, [&] {
+            const ops::WeightInput input = model_.input(id);
+            LinearParameters out         = ops::prepare_linear_weight(input);
+            prepack_qpn_weight(out.weight, input.weight);
+            return out;
+        });
     }
 
     LinearParameters linear(WeightUseId id) const {
-        return with_context(model_.weight(id.parameter).name,
-                            [&] { return ops::prepare_linear_weight(model_.input(id)); });
+        return with_context(model_.weight(id.parameter).name, [&] {
+            const ops::WeightInput input = model_.input(id);
+            LinearParameters out         = ops::prepare_linear_weight(input);
+            prepack_qpn_weight(out.weight, input.weight);
+            return out;
+        });
     }
 
     // A ternary output or proposal head takes the integer route at decode, verify and draft widths
@@ -201,13 +264,21 @@ public:
 
     // Sites whose execution rotates the activation of a Hadamard-rotated matrix.
     LinearParameters rotated_linear(WeightId id) const {
-        return with_context(model_.weight(id).name,
-                            [&] { return ops::prepare_linear_weight(model_.rotated_input(id)); });
+        return with_context(model_.weight(id).name, [&] {
+            const ops::WeightInput input = model_.rotated_input(id);
+            LinearParameters out         = ops::prepare_linear_weight(input);
+            prepack_qpn_weight(out.weight, input.weight);
+            return out;
+        });
     }
 
     LinearParameters rotated_linear(WeightUseId id) const {
-        return with_context(model_.weight(id.parameter).name,
-                            [&] { return ops::prepare_linear_weight(model_.rotated_input(id)); });
+        return with_context(model_.weight(id.parameter).name, [&] {
+            const ops::WeightInput input = model_.rotated_input(id);
+            LinearParameters out         = ops::prepare_linear_weight(input);
+            prepack_qpn_weight(out.weight, input.weight);
+            return out;
+        });
     }
 
     Tensor tensor(WeightId id) const {
@@ -247,6 +318,13 @@ public:
                 } else {
                     out.gate_up = ops::prepare_linear_weight(gate);
                     out.up      = ops::prepare_linear_weight(up);
+                    // [2026-11-17] A tensor-parallel rank's gate and up are two complete device
+                    // objects of their own, so the load-time QPN prepack applies to them too: the
+                    // packed order with its own schedule measured n=4352 k=5120 at 27.9 us against
+                    // 41.5 native. The pair route is skipped for a packed parent (it reads the
+                    // native order) in linear_swiglu's two-parent form.
+                    prepack_qpn_weight(out.gate_up.weight, gate.weight);
+                    prepack_qpn_weight(out.up->weight, up.weight);
                 }
                 out.down = rotated_linear(w.down);
                 // A tensor-parallel rank holds gate and up as two parents: its share of the 17408

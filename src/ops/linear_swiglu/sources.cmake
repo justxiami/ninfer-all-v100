@@ -17,6 +17,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4/nvfp4_linear_swiglu_a4.cu"
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4/nvfp4_linear_swiglu_plan.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4/nvfp4_linear_swiglu_plan_unified.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/nvfp4/nvfp4_linear_swiglu_pair_qpn.cu"
   "${CMAKE_CURRENT_LIST_DIR}/fp8/fp8_linear_swiglu_decode.cu"
   "${CMAKE_CURRENT_LIST_DIR}/fp8/fp8_linear_swiglu_decode_unified.cu"
   "${CMAKE_CURRENT_LIST_DIR}/fp8/fp8_linear_swiglu_small_t.cu"

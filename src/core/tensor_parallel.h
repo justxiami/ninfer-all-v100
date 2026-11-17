@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/device.h"
+#include "core/tp_nccl.h"
 #include "ninfer/model_enums.h"
 
 #include <cuda_bf16.h>
@@ -9,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -189,6 +191,41 @@ struct TensorParallelBand {
 // hyper-connections do).
 enum class TensorParallelSum : std::uint8_t { AddBf16, StoreBf16, StoreFp32 };
 
+// NINFER_QPN_PUSH: a projection that produces a rank's FP32 partial stores the partial's Words
+// itself, in its own epilogue, instead of leaving the reduce's kernel to do it. The words are then
+// already in every other rank's memory when that rank's reduce starts polling, so the wait for the
+// *production* of the partial (and not the cross-device event that announces it) is what the
+// projection's tail overlaps. `rows` are the rows this rank writes -- its row in every other rank's
+// memory under PeerWrite, its own mapped host row under Host -- `epoch` is the exchange's {last
+// epoch, blocks finished} counter and `capacity` the words of one parity row. One 8-byte word is
+// the whole unit of publication -- `(epoch << 32) | float bits`, exactly the word
+// tensor_parallel_words_kernel stores -- so a poll that sees the epoch sees that word's value
+// complete: no fence and no flag of its own (unlike a separate flag, which would need a release
+// fence to promise the values that follow it). Off unless NINFER_QPN_PUSH is set; see
+// docs/ninfer_tp_push_impl_2026-11-16.md.
+struct TensorParallelPushTargets {
+    unsigned long long* rows[kMaxRanks] = {};
+    std::uint32_t* epoch                = nullptr;
+    std::int64_t capacity               = 0;
+    int count                           = 0;
+};
+
+// The epoch of the exchange after one of `epoch`: rows start zeroed, as if every word carried
+// epoch 0, so after 2^32 - 1 exchanges the count goes on at 2, which no unwritten word matches and
+// which keeps the parity, the row's slot, alternating.
+[[nodiscard]] __host__ __device__ inline constexpr std::uint32_t
+next_tensor_parallel_words_epoch(std::uint32_t epoch) noexcept {
+    return epoch == 0xFFFFFFFFU ? 2U : epoch + 1U;
+}
+
+// Where the projection that writes `partial` (`values` FP32 values) stores the exchange's words:
+// filled only when `partial` is a live exchange's slot for those values and that exchange reduces
+// them in the Words form, so a destination any other route reduces -- or another tensor altogether
+// -- answers false and keeps the plain store. The reduce stores the same words again, so a push can
+// only move them earlier, never change them.
+[[nodiscard]] bool tensor_parallel_partial_push(const float* partial, std::size_t values,
+                                                TensorParallelPushTargets& out) noexcept;
+
 // A piece of an exchange: the values from `offset` of the partial and of the output, fenced by
 // events of its own (`index`, below kPieces). Pieces of one exchange take increasing offsets and
 // indices. The default is a whole exchange.
@@ -208,6 +245,20 @@ struct TensorParallelExchangeOptions {
     std::vector<TensorParallelBand> routes;
     // Largest partial exchanged as words.
     std::size_t words_bytes = 32U << 10U;
+    // Take the polling form (Words, or ScatterFlags past it) for every partial that fits one,
+    // instead of the measured band. A polling kernel starts as soon as its own stream reaches it
+    // and waits inside itself, so an eager decode step pays no cross-device event round trip per
+    // exchange; the measured bands are timed inside a captured graph, where those same waits are
+    // graph edges and cost less, so a band can prefer a form that costs more when launched
+    // eagerly. NINFER_TP_FUSE=1 selects it; off by default.
+    bool poll_forms = false;
+    // Sum whole FP32 partials with a NCCL all-reduce instead of the exchange's own peer-read
+    // reduce (`NINFER_TP_NCCL=1`). NCCL keeps the rendezvous inside its kernel, so the host can
+    // issue the collective right after the producer with no cross-device publish events: see
+    // core/tp_nccl.h for what that is meant to remove, and `nccl_max_bytes_` for the size it
+    // covers. Off by default; a failure to build the group or launch the collective falls back to
+    // the exchange's own reduce and is reported once.
+    bool nccl_reduce = false;
     // How many exchanges every rank has already counted (tests: an epoch close to the wrap).
     std::uint32_t words_count = 0;
     // The rounded partials prompt exchanges ask for, Bf16 or Int8 (Fp32: none). Each rank then
@@ -345,6 +396,12 @@ private:
         unsigned long long* host_words = nullptr;
         unsigned long long* peer_words = nullptr;
         std::uint32_t* epoch           = nullptr;
+        // NINFER_QPN_PUSH: set when a projection pushed this slot's words, checked and cleared by
+        // the publish that follows it (see publish_on).
+        std::array<bool, kSlots> pushed{};
+        // NINFER_TP_NCCL: the rank's FP32 sum from the NCCL all-reduce, one slot-sized temporary
+        // this rank's collective writes and the one-part reduce below reads (`nccl_max_bytes_`).
+        float* nccl_sum = nullptr;
         // ScatterFlags: the rank's mapped host area, per slot a row of its finished outputs, then
         // the flags of both phases per slot and block.
         unsigned char* scatter_flags = nullptr;
@@ -387,6 +444,13 @@ private:
     [[nodiscard]] TensorParallelRoute whole_route(std::size_t bytes,
                                                   TensorParallelPartials partials) const noexcept;
 
+    // NINFER_QPN_PUSH: `partial`'s rows, epoch and capacity (see tensor_parallel_partial_push),
+    // and the record that this rank pushed them, which its publish of the slot must consume.
+    [[nodiscard]] bool push_targets(const float* partial, std::size_t values,
+                                    TensorParallelPushTargets& out) noexcept;
+    friend bool tensor_parallel_partial_push(const float* partial, std::size_t values,
+                                             TensorParallelPushTargets& out) noexcept;
+
     // How an exchange on `route` moves the partials, as `partials` asks (see Rounded partials):
     // Fp32 where the route keeps them as computed.
     [[nodiscard]] TensorParallelPartials moved(TensorParallelRoute route,
@@ -424,6 +488,12 @@ private:
     std::int64_t engine_bytes_        = 1 << 20;
     bool engine_measured_             = false;
     bool measured_                    = false;
+    bool poll_forms_                  = false;
+    // NINFER_TP_NCCL: the rank group (null where the branch is off or could not be built), whether
+    // a collective may still be launched, and the largest partial it takes (the warmup covers it).
+    std::unique_ptr<NcclGroup> nccl_;
+    bool nccl_ok_                     = false;
+    std::size_t nccl_max_bytes_       = 0;
     TensorParallelPartials rounded_   = TensorParallelPartials::Fp32;
     std::vector<TensorParallelBand> bands_;
     std::vector<TensorParallelBand> whole_bands_;

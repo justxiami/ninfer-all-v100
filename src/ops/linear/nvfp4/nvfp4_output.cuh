@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
 
 #include <cuda_bf16.h>
@@ -33,6 +34,43 @@ struct Nvfp4ContiguousOutput {
                                                  uint4 values) const {
         auto* destination = data + static_cast<std::int64_t>(token) * rows + parent_row;
         store_vec(destination, values);
+    }
+};
+
+
+// [port 2026-11-16] Straight-through FP32 store, for the tensor-parallel partial-sum plane: the
+// caller reduces these across ranks afterwards, so no BF16 round happens here.
+struct Nvfp4Fp32ContiguousOutput {
+    float* data;
+    std::int32_t rows;
+
+    __device__ __forceinline__ void store(std::int32_t parent_row, std::int32_t token,
+                                          float value) const {
+        data[static_cast<std::int64_t>(token) * rows + parent_row] = value;
+    }
+};
+
+
+// [port 2026-11-16] Residual forms: the sm70 small-T route's DestinationEpilogue adds with
+// residual_add_bf16 (or += on the FP32 plane), so these mirror it bit for bit.
+struct Nvfp4AccumContiguousOutput {
+    __nv_bfloat16* data;
+    std::int32_t rows;
+
+    __device__ __forceinline__ void store(std::int32_t parent_row, std::int32_t token,
+                                          float value) const {
+        auto* p = data + static_cast<std::int64_t>(token) * rows + parent_row;
+        *p      = residual_add_bf16(value, *p);
+    }
+};
+
+struct Nvfp4Fp32AccumContiguousOutput {
+    float* data;
+    std::int32_t rows;
+
+    __device__ __forceinline__ void store(std::int32_t parent_row, std::int32_t token,
+                                          float value) const {
+        data[static_cast<std::int64_t>(token) * rows + parent_row] += value;
     }
 };
 

@@ -128,6 +128,29 @@ struct PrefillBatchHost {
     float* readout        = nullptr;
 };
 
+// One rank's view of the state a layer's mixer and FFN read, so a host thread can issue that rank's
+// layer while another thread issues another rank's (NINFER_TP_PARALLEL_ISSUE in text.cpp).
+//
+// Everything a layer reads that the serial path switches in place is here: the stream and execution
+// view the kernels launch on (ScopedDeviceRank would otherwise write the context's aliases), the
+// workspace (ScopedArenaRank would otherwise switch the arena's bump pointer), the rank index
+// (tensor_rank_), the six control tensors (ScopedControl swaps the active_* members) and the three
+// partial destinations (residual_partial_ and friends). Values a pass sets once -- the attention
+// envelope, the sequence batch, the state slots, io_ -- are read from the context as before: they
+// are the same on every rank and no phase changes them, so they need no lane.
+//
+// A lane is built on the thread that owns the pass and then used by exactly one thread at a time.
+struct IssueLane {
+    cudaStream_t stream = nullptr;
+    DeviceExecutionView execution_view{};
+    WorkspaceArena& scratch;
+    std::size_t index = 0;
+    std::array<const Tensor*, 6> control{};
+    Tensor* residual_partial   = nullptr;
+    float* attention_partial   = nullptr;
+    Tensor* attention_gate     = nullptr;
+};
+
 class TextContext {
 public:
     TextContext(DeviceContext& ctx, const execution::Parameters& weights, WorkspaceArena& work,
@@ -306,19 +329,35 @@ private:
     // `kv_only` appends the layer's K/V rows and returns before its attention output.
     void attn_mix(const BlockParameters& weights, Tensor& x, int index, Phase phase,
                   bool kv_only = false);
+    // The same, reading its rank's state from `lane` instead of this context's switched members.
+    void attn_mix(const IssueLane& lane, const BlockParameters& weights, Tensor& x, int index,
+                  Phase phase, bool kv_only = false);
     // Position-split attention's second half on a rank: the merge of every rank's partial for its
     // query heads, gated by the gates attn_mix kept, and its share of the output projection.
     void attn_merge_output(const BlockParameters& weights, Tensor& x,
                            std::span<const float* const> partials, const Tensor& gate,
                            Phase phase);
+    void attn_merge_output(const IssueLane& lane, const BlockParameters& weights, Tensor& x,
+                           std::span<const float* const> partials, const Tensor& gate,
+                           Phase phase);
     void gdn_mix(const BlockParameters& weights, Tensor& x, int index, Phase phase);
+    void gdn_mix(const IssueLane& lane, const BlockParameters& weights, Tensor& x, int index,
+                 Phase phase);
     void mlp_tail(const BlockParameters& weights, Tensor& x, Phase phase,
                   const ops::SparseMoeHints& hints);
+    void mlp_tail(const IssueLane& lane, const BlockParameters& weights, Tensor& x, Phase phase,
+                  const ops::SparseMoeHints& hints);
+    // A lane over the state this context currently has switched in: the stream, workspace, rank and
+    // active control tensors of the serial path. Every path that is not issuing ranks in parallel
+    // builds one of these, so a layer has a single body for both.
+    [[nodiscard]] IssueLane member_lane() noexcept;
     // The main model's token embedding of `ids` into x, with the adapters' edit of it.
     void embed_input(const Tensor& ids, Tensor& x, cudaStream_t stream);
     // One steering step over x on the rank the context is bound to: `site` names the adapters'
     // factors (frontend/steering.h); `layer` adds that layer's control vector to a Write, -1 none.
     void steer(ops::SteerResidualStep step, std::uint32_t site, std::int32_t layer, Tensor& x);
+    void steer(const IssueLane& lane, ops::SteerResidualStep step, std::uint32_t site,
+               std::int32_t layer, Tensor& x);
     [[nodiscard]] ops::SparseMoeHints next_projection_hints(int layer) const;
 
     // Per-request width of a bound sequence batch; an unbatched call is one row of all columns.
@@ -341,28 +380,40 @@ private:
     void run_tensor_parallel(Tensor& x, Phase phase, Tap& tap);
     // The GDN and FFN geometry of the rank a pass is issuing: a tensor-parallel share, or the model.
     [[nodiscard]] const TextConfig& layer_config() const noexcept {
+        return layer_config(tensor_rank_);
+    }
+    // The same for an issue lane's rank, whose shard the serial tensor_rank_ does not name while
+    // another thread is issuing it.
+    [[nodiscard]] const TextConfig& layer_config(std::size_t rank) const noexcept {
         return stage_runtime_ != nullptr && stage_runtime_->tensor_parallel
-                   ? stage_runtime_->tensor_parallel->shards[tensor_rank_]
+                   ? stage_runtime_->tensor_parallel->shards[rank]
                    : config_;
     }
     // A mixer's output projection: added to the residual, or in a tensor-parallel pass written to
     // the rank's FP32 partial, which the exchange adds.
     void project_residual(const Tensor& input, const LinearParameters& p, Tensor& x,
                           InputBasis basis, bool wide_verification);
+    void project_residual(const IssueLane& lane, const Tensor& input, const LinearParameters& p,
+                          Tensor& x, InputBasis basis, bool wide_verification);
     // The Linear Attention state pool holding GDN layer `layer`, and its index within that pool.
     struct GdnStateRef {
         LinearAttentionStatePool* pool;
         std::uint32_t local;
     };
     [[nodiscard]] GdnStateRef gdn_state(std::uint32_t layer) const;
+    [[nodiscard]] GdnStateRef gdn_state(std::size_t rank, std::uint32_t layer) const;
     // The shard holding GDN layer `layer` and the layer's index within it.
     struct GdnShard {
         std::size_t shard;
         std::uint32_t local;
     };
     [[nodiscard]] GdnShard gdn_shard(std::uint32_t layer) const;
+    [[nodiscard]] GdnShard gdn_shard(std::size_t rank, std::uint32_t layer) const;
     // ReplaySSM record storage for GDN layer `layer`, from the shard that holds it.
     [[nodiscard]] GdnReplayRecordLayer replay_layer(std::uint32_t layer, std::int32_t batch,
+                                                    std::int32_t width) const;
+    [[nodiscard]] GdnReplayRecordLayer replay_layer(std::size_t rank, std::uint32_t layer,
+                                                    std::int32_t batch,
                                                     std::int32_t width) const;
     template <class Tap>
     void target_verify_batch_impl(const Tensor& ids, const Tensor& cache_positions,

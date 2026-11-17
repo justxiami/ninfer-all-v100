@@ -5,12 +5,15 @@
 #include <algorithm>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace ninfer {
 namespace {
@@ -320,11 +323,10 @@ __device__ __forceinline__ std::uint32_t await_word(const unsigned long long* wo
     return static_cast<std::uint32_t>(seen);
 }
 
-// The epoch of the exchange after one of `epoch`. Rows start zeroed, as if every word carried
-// epoch 0, so after 2^32 - 1 exchanges the count goes on at 2: a word nobody stored never matches,
-// and the parity, the row's slot, still alternates.
+// The epoch of the exchange after one of `epoch` (see next_tensor_parallel_words_epoch: the
+// producer side of the same rule, NINFER_QPN_PUSH, reads it from the header).
 __device__ __forceinline__ std::uint32_t next_words_epoch(std::uint32_t epoch) {
-    return epoch == 0xFFFFFFFFU ? 2U : epoch + 1U;
+    return next_tensor_parallel_words_epoch(epoch);
 }
 
 // One rank's words exchange: stores its words into every row of `targets` (its own host row, or
@@ -866,6 +868,23 @@ std::size_t words_values(std::size_t words_bytes, std::size_t slot_bytes) {
     return std::min(words_bytes, slot_bytes) / sizeof(float);
 }
 
+// The largest partial the NCCL branch takes: 1 MiB, or NINFER_TP_NCCL_MAX_BYTES. The group's
+// warmup covers exactly this span, so a larger partial (a prompt chunk's) keeps the exchange's own
+// protocol; the decode partial is 20 KiB.
+std::size_t nccl_bytes_limit() {
+    std::size_t bytes = 1U << 20U;
+    if (const char* raw = std::getenv("NINFER_TP_NCCL_MAX_BYTES");
+        raw != nullptr && raw[0] != '\0') {
+        char* end                       = nullptr;
+        const unsigned long long parsed = std::strtoull(raw, &end, 0);
+        // A NCCL count is in FP32 values, so the cap is rounded down to one.
+        if (end != raw && parsed != 0) {
+            bytes = static_cast<std::size_t>(parsed) / sizeof(float) * sizeof(float);
+        }
+    }
+    return bytes;
+}
+
 // out[i] <- bf16(float(out[i]) + ((part[0][i] + part[1][i]) + ...)) for values [begin, end), or the
 // sum stored as BF16 or FP32 (`sum`); value i of partial r is parts[r][i - firsts[r]], FP32 or
 // rounded to BF16 (`Part`).
@@ -1276,6 +1295,67 @@ std::vector<double> measured_copy_bandwidth(const DeviceContext& context, bool f
 
 } // namespace
 
+// NINFER_QPN_PUSH: every live exchange, so the projection that writes a rank's FP32 partial can
+// find the Words rows that partial feeds from its destination address alone. The model layer hands
+// the ops layer nothing but the plane pointer, and `partial(rank, slot)` is exactly that address,
+// so the registry is the whole lookup: one entry per model, one scan per projected partial.
+namespace {
+
+std::mutex& push_registry_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::vector<TensorParallelExchange*>& push_registry() {
+    static std::vector<TensorParallelExchange*> exchanges;
+    return exchanges;
+}
+
+void push_registry_add(TensorParallelExchange* exchange) {
+    std::lock_guard<std::mutex> lock(push_registry_mutex());
+    push_registry().push_back(exchange);
+}
+
+void push_registry_remove(TensorParallelExchange* exchange) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(push_registry_mutex());
+        std::vector<TensorParallelExchange*>& exchanges = push_registry();
+        exchanges.erase(std::remove(exchanges.begin(), exchanges.end(), exchange), exchanges.end());
+    } catch (...) {
+        // A lookup that finds the entry again would only push into freed memory, but nothing
+        // useful can be done from here: the exchange is being destroyed with its context.
+    }
+}
+
+// NINFER_QPN_PUSH: read once per run, like the other route switches (`0` and unset keep the plain
+// store). A push is only ever made into a route that polls words, so on its own this switch can do
+// nothing where no route does (see `describe`).
+bool qpn_push_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("NINFER_QPN_PUSH");
+        if (raw == nullptr || raw[0] == '\0') { return false; }
+        return std::strcmp(raw, "0") != 0;
+    }();
+    return enabled;
+}
+
+} // namespace
+
+bool tensor_parallel_partial_push(const float* partial, std::size_t values,
+                                  TensorParallelPushTargets& out) noexcept {
+    out = TensorParallelPushTargets{};
+    if (partial == nullptr || values == 0 || !qpn_push_enabled()) { return false; }
+    try {
+        std::lock_guard<std::mutex> lock(push_registry_mutex());
+        for (TensorParallelExchange* exchange : push_registry()) {
+            if (exchange != nullptr && exchange->push_targets(partial, values, out)) { return true; }
+        }
+    } catch (...) {
+        out = TensorParallelPushTargets{};
+    }
+    return false;
+}
+
 std::vector<double> rank_copy_bandwidth(const DeviceContext& context) {
     return measured_copy_bandwidth(context, false);
 }
@@ -1309,6 +1389,9 @@ std::size_t TensorParallelExchange::device_bytes() const noexcept {
     if (ranks_.empty()) { return 0; }
     const Rank& rank  = ranks_.front();
     std::size_t bytes = kSlots * slot_bytes_ + 2 * sizeof(std::uint32_t);
+    if (rank.nccl_sum != nullptr) {
+        bytes += ranks_.size() * nccl_max_bytes_;
+    }
     if (rank.rounded[0] != nullptr) {
         bytes += kSlots * rounded_bytes(slot_bytes_ / sizeof(float));
     }
@@ -1334,6 +1417,13 @@ TensorParallelExchange::TensorParallelExchange(const DeviceContext& context,
         throw std::invalid_argument("a tensor-parallel slot holds a positive number of floats");
     }
     peer_ = context.peer_access();
+    // NINFER_TP_FUSE: every partial that fits a polling form takes it (see `poll_forms`). Read
+    // here so the option and the environment agree; neither set keeps the measured bands.
+    if (const char* fuse = std::getenv("NINFER_TP_FUSE");
+        fuse != nullptr && fuse[0] != '\0' && std::strcmp(fuse, "0") != 0) {
+        poll_forms_ = true;
+    }
+    poll_forms_ = poll_forms_ || options.poll_forms;
     const bool peer_transport = options.transport == TensorParallelTransport::PeerRead ||
                                 options.transport == TensorParallelTransport::PeerWrite;
     if (peer_transport && !peer_) {
@@ -1390,6 +1480,37 @@ TensorParallelExchange::TensorParallelExchange(const DeviceContext& context,
             check(ninfer::copy_and_wait(rank.epoch, count, sizeof(count), cudaMemcpyHostToDevice),
                   "cudaMemcpy");
         }
+        // NINFER_TP_NCCL: one communicator per rank, built once for the whole exchange. Every
+        // failure here -- NCCL not in this build, a warmup that does not check out, no memory for
+        // the sum -- is reported and leaves the exchanges on their own protocol: the branch is an
+        // experiment, never something the exchange depends on.
+        if (options.nccl_reduce || tp_nccl_enabled()) {
+            nccl_max_bytes_ = std::min(nccl_bytes_limit(), slot_bytes_);
+            try {
+                nccl_ = std::make_unique<NcclGroup>(context.device_ids(), nccl_max_bytes_);
+                for (Rank& rank : ranks_) {
+                    DeviceBinding bind(rank.device);
+                    check(cudaMalloc(reinterpret_cast<void**>(&rank.nccl_sum), nccl_max_bytes_),
+                          "cudaMalloc NCCL sum");
+                    check(cudaMemset(rank.nccl_sum, 0, nccl_max_bytes_), "cudaMemset NCCL sum");
+                }
+                nccl_ok_ = true;
+            } catch (const std::exception& error) {
+                for (Rank& rank : ranks_) {
+                    if (rank.nccl_sum != nullptr) {
+                        DeviceBinding bind(rank.device);
+                        (void)ninfer::free_device_memory(rank.nccl_sum);
+                        rank.nccl_sum = nullptr;
+                    }
+                }
+                nccl_.reset();
+                nccl_ok_ = false;
+                std::fprintf(stderr,
+                             "tensor-parallel exchange: NCCL reduce unavailable, keeping the "
+                             "exchange's own protocol: %s\n",
+                             error.what());
+            }
+        }
         if (!options.routes.empty()) {
             for (std::size_t i = 0; i < options.routes.size(); ++i) {
                 const TensorParallelTransport transport = options.routes[i].route.transport;
@@ -1410,6 +1531,11 @@ TensorParallelExchange::TensorParallelExchange(const DeviceContext& context,
             whole_bands_ = merged(whole_bands_);
             provide(needs(bands_));
             provide(needs(whole_bands_));
+            if (poll_forms_ && words_values_ != 0) {
+                Needs words;
+                (peer_ ? words.peer_words : words.host_words) = true;
+                provide(words);
+            }
         } else {
             std::vector<TensorParallelTransport> transports;
             if (options.transport != TensorParallelTransport::Auto) {
@@ -1423,6 +1549,9 @@ TensorParallelExchange::TensorParallelExchange(const DeviceContext& context,
             }
             measure(transports);
         }
+        // NINFER_QPN_PUSH: findable only once built, so a failed construction never leaves a
+        // half-made exchange to push into.
+        push_registry_add(this);
     } catch (...) {
         release();
         throw;
@@ -1432,6 +1561,7 @@ TensorParallelExchange::TensorParallelExchange(const DeviceContext& context,
 TensorParallelExchange::~TensorParallelExchange() { release(); }
 
 void TensorParallelExchange::release() noexcept {
+    push_registry_remove(this);
     for (Rank& rank : ranks_) {
         DeviceBinding bind(rank.device);
         for (std::size_t slot = 0; slot < kSlots; ++slot) {
@@ -1467,14 +1597,19 @@ void TensorParallelExchange::release() noexcept {
         if (rank.host_words != nullptr) { (void)ninfer::free_host_memory(rank.host_words); }
         if (rank.peer_words != nullptr) { (void)ninfer::free_device_memory(rank.peer_words); }
         if (rank.epoch != nullptr) { (void)ninfer::free_device_memory(rank.epoch); }
+        if (rank.nccl_sum != nullptr) { (void)ninfer::free_device_memory(rank.nccl_sum); }
         if (rank.scatter_flags != nullptr) { (void)ninfer::free_host_memory(rank.scatter_flags); }
         if (rank.peer_flags != nullptr) { (void)ninfer::free_device_memory(rank.peer_flags); }
         rank.peer_flags    = nullptr;
         rank.host_words    = nullptr;
         rank.peer_words    = nullptr;
         rank.epoch         = nullptr;
+        rank.nccl_sum      = nullptr;
         rank.scatter_flags = nullptr;
     }
+    // The comms go last: their destroy path may still touch the devices the buffers above lived on.
+    nccl_.reset();
+    nccl_ok_ = false;
     ranks_.clear();
 }
 
@@ -1691,6 +1826,11 @@ void TensorParallelExchange::measure(const std::vector<TensorParallelTransport>&
         std::tie(bands_, whole_bands_) = choose({});
         provide(needs(bands_));
         provide(needs(whole_bands_));
+        if (poll_forms_ && words_values_ != 0) {
+            Needs words;
+            (peer_ ? words.peer_words : words.host_words) = true;
+            provide(words);
+        }
         return;
     }
     provide(needs(every));
@@ -1831,6 +1971,13 @@ void TensorParallelExchange::measure(const std::vector<TensorParallelTransport>&
     std::tie(bands_, whole_bands_) = choose(microseconds);
     if (!rounded.empty()) { std::tie(rounded_bands_, rounded_whole_bands_) = choose(rounded); }
 
+    // The polling form needs its rows even where no band kept them (see `poll_forms`).
+    if (poll_forms_ && words_values_ != 0) {
+        Needs words;
+        (peer_ ? words.peer_words : words.host_words) = true;
+        provide(words);
+    }
+
     // Free what no band takes.
     Needs keep = needs(bands_);
     for (const auto* bands : {&whole_bands_, &rounded_bands_, &rounded_whole_bands_}) {
@@ -1841,6 +1988,13 @@ void TensorParallelExchange::measure(const std::vector<TensorParallelTransport>&
         keep.peer_words    = keep.peer_words || also.peer_words;
         keep.scatter_flags = keep.scatter_flags || also.scatter_flags;
         keep.peer_flags    = keep.peer_flags || also.peer_flags;
+    }
+    if (poll_forms_ && words_values_ != 0) {
+        if (peer_) {
+            keep.peer_words = true;
+        } else {
+            keep.host_words = true;
+        }
     }
     for (Rank& rank : ranks_) {
         DeviceBinding bind(rank.device);
@@ -1968,11 +2122,46 @@ std::string TensorParallelExchange::describe() const {
                    : "; peer-write rows by the copy engines from " +
                          size_text(static_cast<std::size_t>(engine_bytes_));
     }
+    if (poll_forms_ && words_values_ != 0) {
+        out += "; polling form for every partial up to " +
+               size_text(words_values_ * sizeof(float)) + " (NINFER_TP_FUSE)";
+    }
+    if (nccl_ok_ && nccl_ != nullptr) {
+        out += "; NCCL all-reduce for whole peer-read FP32 partials up to " +
+               size_text(nccl_max_bytes_) + " (NINFER_TP_NCCL)";
+    } else if (tp_nccl_enabled()) {
+        out += "; NINFER_TP_NCCL is set but no NCCL group was built";
+        const std::string note = tp_nccl_build_note();
+        if (!note.empty()) { out += " (" + note + ")"; }
+    }
+    // NINFER_QPN_PUSH: say where it cannot take effect, since a push is only ever made into words.
+    if (qpn_push_enabled() && words_values_ == 0) {
+        out += "; NINFER_QPN_PUSH cannot push: the ranks share a card";
+    } else if (qpn_push_enabled() && !poll_forms_) {
+        out += "; NINFER_QPN_PUSH pushes only into words rows (a route that polls them, or "
+               "NINFER_TP_FUSE=1)";
+    }
     return out;
 }
 
 TensorParallelRoute TensorParallelExchange::route(std::size_t bytes, TensorParallelSum sum,
                                                   TensorParallelPartials partials) const noexcept {
+    // NINFER_TP_NCCL: reduce_on sums every partial the branch takes with the collective itself, and
+    // it gates on the whole peer-read route. Pin that route for the sizes the branch covers: a
+    // measured Scatter/ScatterFlags band would otherwise make the switch silently do nothing.
+    if (nccl_ok_ && bytes <= nccl_max_bytes_) {
+        const TensorParallelRoute nccl{peer_ ? TensorParallelTransport::PeerRead
+                                             : TensorParallelTransport::Host,
+                                       TensorParallelForm::Whole};
+        if (legal(nccl, bytes)) { return nccl; }
+    }
+    // The polling form where it holds: no cross-device event waits, the wait is inside the kernel.
+    if (poll_forms_ && words_values_ != 0) {
+        const TensorParallelRoute words{peer_ ? TensorParallelTransport::PeerWrite
+                                              : TensorParallelTransport::Host,
+                                        TensorParallelForm::Words};
+        if (legal(words, bytes)) { return words; }
+    }
     const bool rounded = partials != TensorParallelPartials::Fp32 && !rounded_bands_.empty();
     const TensorParallelRoute chosen = band_of(rounded ? rounded_bands_ : bands_, bytes).route;
     // Two ranks storing an FP32 sum reduce whole (see Scatter above).
@@ -2016,6 +2205,64 @@ float* TensorParallelExchange::inbox_row(std::size_t rank, std::size_t sender,
 float* TensorParallelExchange::partial(std::size_t rank, std::size_t slot) const {
     check_slot(rank, slot, 0);
     return ranks_[rank].device_slot[slot];
+}
+
+bool TensorParallelExchange::push_targets(const float* partial, std::size_t values,
+                                          TensorParallelPushTargets& out) noexcept {
+    out = TensorParallelPushTargets{};
+    if (partial == nullptr || values == 0 || ranks_.empty()) { return false; }
+    // A parity half of a row has to hold the values, and its words have to stay 8-byte aligned:
+    // row `kSlots * words_values_` words in, half (epoch & 1) * words_values_ further.
+    if (words_values_ == 0 || values > words_values_ || (words_values_ % 2U) != 0U) { return false; }
+    std::size_t rank = ranks_.size();
+    std::size_t slot = 0;
+    for (std::size_t r = 0; r < ranks_.size() && rank == ranks_.size(); ++r) {
+        for (std::size_t s = 0; s < kSlots; ++s) {
+            if (ranks_[r].device_slot[s] == partial) {
+                rank = r;
+                slot = s;
+                break;
+            }
+        }
+    }
+    if (rank == ranks_.size()) { return false; }
+    // Only a reduce that polls these rows may be handed words: any other form reads the partial
+    // across the link or out of the inbox and would never consume them (tensor_parallel_partial_push).
+    const TensorParallelRoute chosen =
+        route(values * sizeof(float), TensorParallelSum::AddBf16, TensorParallelPartials::Fp32);
+    if (chosen.form != TensorParallelForm::Words) { return false; }
+    int count = 0;
+    if (chosen.transport == TensorParallelTransport::PeerWrite) {
+        // The rank's row in every other rank's memory: each of those reduces it in its own card.
+        const std::size_t row = kSlots * words_values_;
+        for (std::size_t other = 0; other < ranks_.size(); ++other) {
+            if (other == rank) { continue; }
+            if (ranks_[other].peer_words == nullptr || count == static_cast<int>(kMaxRanks)) {
+                out = TensorParallelPushTargets{};
+                return false;
+            }
+            out.rows[count++] = ranks_[other].peer_words + rank * row;
+        }
+    } else if (chosen.transport == TensorParallelTransport::Host) {
+        // Its own mapped host row, which the other ranks poll across the bus.
+        if (ranks_[rank].host_words == nullptr) {
+            out = TensorParallelPushTargets{};
+            return false;
+        }
+        out.rows[count++] = ranks_[rank].host_words;
+    } else {
+        out = TensorParallelPushTargets{};
+        return false;
+    }
+    if (count == 0 || ranks_[rank].epoch == nullptr) {
+        out = TensorParallelPushTargets{};
+        return false;
+    }
+    out.epoch    = ranks_[rank].epoch;
+    out.capacity = static_cast<std::int64_t>(words_values_);
+    out.count    = count;
+    ranks_[rank].pushed[slot] = true;
+    return true;
 }
 
 TensorParallelPartials TensorParallelExchange::moved(TensorParallelRoute route,
@@ -2154,6 +2401,17 @@ void TensorParallelExchange::publish_on(TensorParallelRoute route, std::size_t r
                                         TensorParallelPartials partials) {
     Rank& self = ranks_[rank];
     DeviceBinding bind(self.device);
+    // NINFER_QPN_PUSH: a partial whose producer pushed its words may only be published on the route
+    // whose reduce polls them. Any other route leaves a word behind that a later exchange of the
+    // same epoch could take for its own (a push the reduce never consumes), so the two disagree
+    // loudly instead. The route is the reduce's: same bytes, same sum, same partials.
+    if (self.pushed[slot]) {
+        if (route.form != TensorParallelForm::Words) {
+            throw std::logic_error(
+                "tensor-parallel publish: a pushed partial takes a route that does not poll words");
+        }
+        self.pushed[slot] = false;
+    }
     self.output[slot][piece.index]        = out;
     self.reduced_ready[slot][piece.index] = false;
     // Words leave the slot where it is: the reduce's kernel stores them itself. PeerRead leaves it
@@ -2232,6 +2490,35 @@ void TensorParallelExchange::reduce_on(TensorParallelRoute route, std::size_t ra
     Rank& self = ranks_[rank];
     DeviceBinding bind(self.device);
     const bool rounded = partials != TensorParallelPartials::Fp32;
+    // NINFER_TP_NCCL: sum the ranks' FP32 partials with a NCCL all-reduce. NCCL keeps the rendezvous
+    // inside its own kernel, so the host issues it on the producer's stream immediately after the
+    // producer instead of wiring three cross-device publish events first -- the eager-launch cost
+    // this branch exists to test (see core/tp_nccl.h). The collective writes this rank's temporary;
+    // the one-part reduce below then applies the call's own store semantics (residual add, BF16
+    // store, or FP32 store), so the output is exactly what the protocol's reduce would have written
+    // apart from NCCL's summation order. Only a whole, unrounded, peer-read partial that every rank
+    // contributes is summed this way; every other exchange keeps the protocol below.
+    if (nccl_ok_ && nccl_ != nullptr && self.nccl_sum != nullptr && !rounded && count > 0 &&
+        static_cast<std::size_t>(count) * sizeof(float) <= nccl_max_bytes_ &&
+        route.form == TensorParallelForm::Whole &&
+        route.transport == TensorParallelTransport::PeerRead && piece.index == 0 &&
+        piece.offset == 0 && contributors == ranks_.size()) {
+        std::string error;
+        if (tp_nccl_all_reduce(nccl_->comm(rank), self.device_slot[slot], self.nccl_sum, count,
+                               stream, &error)) {
+            const float* const parts[1]  = {self.nccl_sum};
+            const std::int64_t firsts[1] = {0};
+            reduce_values(out, parts, firsts, 1, 0, count, stream, sum);
+            return;
+        }
+        // A failed launch wrote only the temporary, so the protocol below still computes the same
+        // sum from the slots. Report once and keep the protocol for the rest of the run.
+        std::fprintf(stderr,
+                     "tensor-parallel exchange: NCCL all-reduce failed, falling back to the "
+                     "exchange's own reduce: %s\n",
+                     error.c_str());
+        nccl_ok_ = false;
+    }
     if (route.form == TensorParallelForm::Words) {
         WordsArgs args{};
         args.out              = out;

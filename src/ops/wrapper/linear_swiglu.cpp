@@ -15,6 +15,7 @@
 #include "ops/linear/sm70/sm70_project.h"
 #include "ops/linear_swiglu/fp8/fp8_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_int8_grouped.cuh"
+#include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_pair_qpn.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/q4/q4_linear_swiglu_kernels.h"
 #include "ops/linear_swiglu/q4/q4_linear_swiglu_plan.h"
@@ -320,6 +321,33 @@ void linear_swiglu(const Tensor& x, const Weight& gate_weight, const Weight& up_
         detail::q4_linear_swiglu_two_parent_gemv_supported(gate_weight, up_weight) &&
         x.is_contiguous() && out.is_contiguous() && aligned_to(x.data, 16)) {
         detail::q4_linear_swiglu_two_parent_gemv_launch(x, gate_weight, up_weight, out, stream);
+        return;
+    }
+    // A tensor-parallel rank's NVFP4 gate/up pair leaves the generic composition below for the pair
+    // entry in ops/linear_swiglu/nvfp4/ (its header carries the bit-equivalence argument, and the
+    // predicate mirrors the route the two linear() calls below would take; anything it rejects keeps
+    // that composition unchanged).
+    //
+    // `NINFER_QPN_PAIR_FUSED=1` selects the one-launch variant of the pair entry: one CTA, two warp
+    // groups, gate and up sharing the grid and the activation reads. Both variants are the same
+    // arithmetic bit for bit -- the same per-parent QPN schedule, the same FP32 SwiGLU with one BF16
+    // round -- so the switch is an A/B on time only. Off by default: the two-launch form.
+    // A prepacked (load-time QPN-permuted) parent cannot ride the pair entry: its kernels read the
+    // native order. Falling through to the two linear() calls is both correct and faster -- each
+    // takes the packed QPN GEMM, which is where the packed order pays off.
+    const bool packed_parent = gate_weight.layout == QuantLayout::VoltaQpnPrepacked ||
+                               up_weight.layout == QuantLayout::VoltaQpnPrepacked;
+    if (!packed_parent &&
+        detail::nvfp4_linear_swiglu_pair_qpn_fused_supported(x, gate_weight, up_weight, out,
+                                                            policy)) {
+        detail::nvfp4_linear_swiglu_pair_qpn_fused_launch(x, gate_weight, up_weight, out, policy,
+                                                         stream);
+        return;
+    }
+    if (!packed_parent &&
+        detail::nvfp4_linear_swiglu_pair_qpn_supported(x, gate_weight, up_weight, out, policy)) {
+        detail::nvfp4_linear_swiglu_pair_qpn_launch(x, gate_weight, up_weight, out, policy, ws,
+                                                    stream);
         return;
     }
     auto scope  = ws.scope();

@@ -19,6 +19,8 @@
 
 namespace ninfer {
 
+struct RankView;
+
 // The most ranks one context holds. Layer pipelines and tensor groups are both bounded well below
 // this; the limit exists so a mistyped device list fails at construction.
 inline constexpr std::size_t kMaxRanks = 8;
@@ -108,6 +110,9 @@ struct DeviceContext {
     [[nodiscard]] bool model_parallel() const noexcept;
     // Rank `index`'s resources. Throws std::out_of_range past the end.
     [[nodiscard]] const RankContext& rank(std::size_t index) const;
+    // Rank `index`'s aliases without the switching state, for a thread issuing that rank's work.
+    // Throws std::out_of_range past the end, like rank().
+    [[nodiscard]] RankView rank_view(std::size_t index) const;
     // The rank that takes input (embedding, ingress) and the rank that produces output (head,
     // sampling, egress). Both are rank 0 on one device.
     [[nodiscard]] const RankContext& entry() const { return rank(0); }
@@ -154,6 +159,26 @@ private:
     std::vector<std::string> peer_notes_;
     std::size_t active_rank_ = 0;
     bool peer_access_        = false;
+};
+
+// One rank's fixed execution aliases, for a thread that issues that rank's work while another
+// thread issues another rank's. `DeviceContext::activate_rank` makes one context's aliases follow
+// the calling thread's current rank, so two threads cannot switch one context at the same time;
+// this view is the same aliases for a rank the caller names and holds no mutable state, so any
+// number of threads can read a different rank's aliases at once. Everything in it is fixed after
+// construction (a device's properties are left on RankContext: copying them per launch is a KiB).
+struct RankView {
+    std::size_t index            = 0;
+    int device                   = 0;
+    cudaStream_t stream          = nullptr;
+    cudaStream_t transfer_stream = nullptr;
+    cudaStream_t vision_stream   = nullptr;
+    cudaEvent_t fence            = nullptr;
+
+    [[nodiscard]] DeviceExecutionView execution_view(
+        std::int32_t multiprocessor_count) const noexcept {
+        return DeviceExecutionView{stream, multiprocessor_count};
+    }
 };
 
 // Makes rank `rank`'s device current for a scope and restores the previous current device.

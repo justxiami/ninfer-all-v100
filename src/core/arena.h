@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <memory>
+#include <atomic>
 #include <vector>
 
 namespace ninfer {
@@ -79,6 +81,24 @@ public:
     // Peak for a specific rank, for reporting each card's workspace high-water mark.
     [[nodiscard]] std::size_t peak_used_for_rank(std::size_t rank) const;
 
+    // --- parallel issue support ---------------------------------------------------------------
+    //
+    // A pass can issue one host thread per rank instead of switching this arena between ranks (see
+    // NINFER_TP_PARALLEL_ISSUE in models/qwen3_5/execution/text.cpp). A lane takes a non-owning
+    // DeviceArena over the free part of its rank's storage, so its bump pointer and peak are that
+    // object's alone and the arena's switching state is never written by the lane's thread; every
+    // allocation a lane makes is inside a lane scope, so the rank's own offset is unchanged when the
+    // phase ends. Only the peak has to come back here, because reporting reads it from the arena.
+    //
+    // rank_free_storage() is read on the thread that owns the arena, where no lane is running yet;
+    // retain_lane_peaks() likewise. report_lane_peak() is atomic because the reporter is not
+    // necessarily the thread that ran the lane.
+    [[nodiscard]] DeviceSpan rank_free_storage(std::size_t rank) const;
+    // The rank's current bump offset: where rank_free_storage() begins.
+    [[nodiscard]] std::size_t rank_offset(std::size_t rank) const;
+    void retain_lane_peaks(std::size_t ranks);
+    void report_lane_peak(std::size_t rank, std::size_t peak) noexcept;
+
 private:
     struct RankBacking {
         void* base       = nullptr;
@@ -105,6 +125,10 @@ private:
     // no extra work.
     std::vector<RankBacking> ranks_;
     std::size_t active_rank_ = 0;
+    // Highest end offset each rank's issue lane reached, one entry per rank, allocated the first
+    // time a pass opens lanes. Empty on every path that never uses one.
+    std::unique_ptr<std::atomic<std::size_t>[]> lane_peaks_;
+    std::size_t lane_peak_count_ = 0;
 };
 
 using WorkspaceArena = DeviceArena;

@@ -23,6 +23,10 @@ enum class QuantLayout : std::uint16_t {
     // Rows of whole ggml blocks, as a GGUF stores them.
     GgufBlocks = 5,
     RowInterleaved = 6,
+    // NVFP4 codes and BlockScaleK16M128x4 scales permuted at load into the quadpair-split-N
+    // fragment order the V100 QPN decode GEMM reads (nvfp4_prepack_sm70.cu of the local fork).
+    // Device-only, like RowSplitPanel: never stored in a `.ninfer`.
+    VoltaQpnPrepacked = 7,
 };
 
 // Rows per stored panel. Four 32-byte records is exactly one 128-byte line, which is all the

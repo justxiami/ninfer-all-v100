@@ -46,14 +46,25 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
+#include <exception>
 #include <initializer_list>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
+
+#include "core/cpu_spin_pool.h"  // spin_hint()
 
 namespace ninfer::models::qwen3_5::execution {
 namespace {
@@ -1493,15 +1504,33 @@ void TextContext::mtp_propose_batch(const Tensor& hidden, Tensor& logits, Tensor
     proposal_argmax(hidden, logits, draft_tokens);
 }
 
+IssueLane TextContext::member_lane() noexcept {
+    return IssueLane{ctx_.stream,
+                     ctx_.execution_view(),
+                     work_,
+                     tensor_rank_,
+                     {active_cache_positions_, active_rope_positions_, active_kv_table_rows_,
+                      active_valid_columns_, active_linear_state_source_slots_,
+                      active_linear_state_destination_slots_},
+                     residual_partial_,
+                     attention_partial_,
+                     attention_gate_};
+}
+
 void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase ph, bool kv_only) {
+    attn_mix(member_lane(), w, x, fidx, ph, kv_only);
+}
+
+void TextContext::attn_mix(const IssueLane& lane, const BlockParameters& w, Tensor& x, int fidx,
+                           Phase ph, bool kv_only) {
     const auto& p  = std::get<AttentionParameters>(w.mixer);
-    cudaStream_t s = ctx_.stream;
+    cudaStream_t s = lane.stream;
     const int T    = x.ne[1];
     // A tensor-parallel rank runs its KV heads and the query heads that read them, over its own
     // planes of the layer's KV cache.
-    const TextConfig& config = layer_config();
+    const TextConfig& config = layer_config(lane.index);
     const std::size_t kv_rank =
-        stage_runtime_ != nullptr && stage_runtime_->tensor_parallel ? tensor_rank_ : 0;
+        stage_runtime_ != nullptr && stage_runtime_->tensor_parallel ? lane.index : 0;
     if (active_causal_attention_envelope_ == nullptr) {
         throw std::logic_error("Text GQA execution envelope is not set");
     }
@@ -1514,17 +1543,17 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
         with_segments(*active_causal_attention_envelope_);
     // A position-split rank attends over its own pages into its partial output and keeps its query
     // heads' gates; attn_merge_output merges and projects once every rank's partial is out.
-    const bool positions = attention_partial_ != nullptr;
+    const bool positions = lane.attention_partial != nullptr;
     const auto query_heads = static_cast<std::int32_t>(config.attention->num_attention_heads);
     const auto partial_of  = [&](std::int32_t column, std::int32_t columns) {
-        return Tensor(attention_partial_ + static_cast<std::size_t>(column) *
+        return Tensor(lane.attention_partial + static_cast<std::size_t>(column) *
                                                ops::causal_attention_partial_elements(query_heads, 1),
                       DType::FP32,
                       {static_cast<std::int32_t>(
                           ops::causal_attention_partial_elements(query_heads, columns))});
     };
 
-    const auto projection        = workspace::text_attention_projection(work_, config, T);
+    const auto projection        = workspace::text_attention_projection(lane.scratch, config, T);
     const Tensor& input_signs    = projection_signs(p.projection);
     const InputBasis input_basis = rotated(input_signs) ? InputBasis::Rotated : InputBasis::Primal;
     // The NVFP4 W4A4 route can normalize while it quantizes, which skips the BF16 round trip of
@@ -1541,7 +1570,7 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
                                 single->weight, single->policy, T);
     Tensor h;
     if (!fused_nvfp4 && !fused_int8) {
-        h = workspace::matrix(work_, DType::BF16, dimension(config_.hidden_size), T);
+        h = workspace::matrix(lane.scratch, DType::BF16, dimension(config_.hidden_size), T);
     }
     if (input_basis == InputBasis::Rotated) {
         ops::rmsnorm_hadamard(x, w.input_norm, config_.rms_norm_eps, true, input_signs, h, s);
@@ -1564,25 +1593,25 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     if (fused_nvfp4) {
         ops::attn_input_proj_fused_rmsnorm_nvfp4(x, w.input_norm, config_.rms_norm_eps,
                                                  single->weight, q_flat, gate_flat, k_flat, v_flat,
-                                                 single->policy, work_, s);
+                                                 single->policy, lane.scratch, s);
     } else if (fused_int8) {
         ops::attn_input_proj_fused_rmsnorm_int8(x, w.input_norm, config_.rms_norm_eps,
                                                 single->weight, q_flat, gate_flat, k_flat, v_flat,
-                                                single->policy, work_, s);
+                                                single->policy, lane.scratch, s);
     } else {
-        attention_projection(h, p, q_flat, gate_flat, k_flat, v_flat, work_, s, input_basis);
+        attention_projection(h, p, q_flat, gate_flat, k_flat, v_flat, lane.scratch, s, input_basis);
     }
 
-    const auto results = workspace::text_attention_results(work_, config, T);
+    const auto results = workspace::text_attention_results(lane.scratch, config, T);
     Tensor qn =
         results.normalized_query.view({dimension(config.attention->head_dim),
                                        dimension(config.attention->num_attention_heads), T});
     Tensor kn = results.normalized_key.view({dimension(config.attention->head_dim),
                                              dimension(config.attention->num_key_value_heads), T});
     const Tensor& cache_positions =
-        active_cache_positions_ != nullptr ? *active_cache_positions_ : io_.pos;
+        lane.control[0] != nullptr ? *lane.control[0] : io_.pos;
     const Tensor& rope_positions =
-        active_rope_positions_ != nullptr ? *active_rope_positions_ : io_.rope_pos;
+        lane.control[1] != nullptr ? *lane.control[1] : io_.rope_pos;
     Tensor rope_for_op = active_sequence_batch_ != 0 ? rope_positions.view({T}) : rope_positions;
     text_qk_norm_rope(rope_for_op, *config_.rope_parameters, *config.attention,
                       config_.rms_norm_eps, p.query_norm, p.key_norm, q, k, qn, kn, rope_yarn_, s);
@@ -1591,7 +1620,7 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
                                        dimension(config.attention->num_attention_heads), T});
     const bool rotated_output = rotated(p.output.hadamard_signs);
     const Tensor& kv_table_rows =
-        active_kv_table_rows_ != nullptr ? *active_kv_table_rows_ : io_.text_kv_table_row;
+        lane.control[2] != nullptr ? *lane.control[2] : io_.text_kv_table_row;
     if (kv_only) {
         // The rows the attention call would append, through the same launch on its prompt route;
         // a call on a small-T route appends inside its kernels, so it runs whole below and its
@@ -1631,7 +1660,7 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
                                            dimension(config.attention->num_attention_heads), width,
                                            active_sequence_batch_});
         Tensor position_batch = cache_positions.view({width, active_sequence_batch_});
-        const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
+        const Tensor valid = lane.control[3] != nullptr ? *lane.control[3] : Tensor{};
         // The gate rides along with the attention call: where the route can, the reduce epilogue
         // applies it at the store, and every other route applies it inside the Op. One contract
         // either way, and the same bytes the standalone multiply produced. A rotated output
@@ -1643,12 +1672,12 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
              dimension(config.attention->num_attention_heads),
              dimension(config.attention->num_key_value_heads)},
             static_cast<float>(1.0 / std::sqrt(static_cast<double>(config.attention->head_dim))),
-            batch_text_kv_->batch_layer_view(fidx, kv_rank), envelope, work_, a_batch, s,
+            batch_text_kv_->batch_layer_view(fidx, kv_rank), envelope, lane.scratch, a_batch, s,
             rotated_output || positions ? nullptr : &gate_batch, positions ? &partial : nullptr);
     } else if (!active_segments_.empty()) {
         // Each segment attends over its own sequence exactly as its prefill alone would.
         for (const SegmentBinding& segment : active_segments_) {
-            auto scope           = work_.scope();
+            auto scope           = lane.scratch.scope();
             Tensor a_segment     = a.slice(2, segment.column, segment.columns);
             Tensor gate_segment  = gate.slice(2, segment.column, segment.columns);
             Tensor partial = positions ? partial_of(segment.column, segment.columns) : Tensor{};
@@ -1663,7 +1692,7 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
                 static_cast<float>(1.0 /
                                    std::sqrt(static_cast<double>(config.attention->head_dim))),
                 batch_text_kv_->batch_layer_view(fidx, kv_rank), with_segments(segment.envelope),
-                work_, a_segment, s, rotated_output || positions ? nullptr : &gate_segment,
+                lane.scratch, a_segment, s, rotated_output || positions ? nullptr : &gate_segment,
                 positions ? &partial : nullptr);
         }
     } else {
@@ -1674,17 +1703,17 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
              dimension(config.attention->num_attention_heads),
              dimension(config.attention->num_key_value_heads)},
             static_cast<float>(1.0 / std::sqrt(static_cast<double>(config.attention->head_dim))),
-            batch_text_kv_->batch_layer_view(fidx, kv_rank), envelope, work_, a, s,
+            batch_text_kv_->batch_layer_view(fidx, kv_rank), envelope, lane.scratch, a, s,
             rotated_output || positions ? nullptr : &gate, positions ? &partial : nullptr);
     }
     if (kv_only) { return; }
     if (positions) {
         // The rank's query heads' gates, contiguous for the merge.
-        const TensorShare& share = stage_runtime_->tensor_parallel->shares[tensor_rank_];
+        const TensorShare& share = stage_runtime_->tensor_parallel->shares[lane.index];
         const std::size_t row =
             static_cast<std::size_t>(config.attention->head_dim) * sizeof(__nv_bfloat16);
         const std::size_t heads = share.query_head_end - share.query_head_begin;
-        CUDA_CHECK(cudaMemcpy2DAsync(attention_gate_->data, heads * row,
+        CUDA_CHECK(cudaMemcpy2DAsync(lane.attention_gate->data, heads * row,
                                      static_cast<const std::byte*>(gate.data) +
                                          share.query_head_begin * row,
                                      static_cast<std::size_t>(query_heads) * row, heads * row,
@@ -1695,73 +1724,90 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     Tensor gated    = a.view({dimension(config.attention->query_width()), T});
     if (rotated_output) {
         ops::sigmoid_mul_hadamard(gate, a, p.output.hadamard_signs, gated, s);
-        project_residual(gated, p.output, x, InputBasis::Rotated, wide);
+        project_residual(lane, gated, p.output, x, InputBasis::Rotated, wide);
         return;
     }
-    project_residual(gated, p.output, x, InputBasis::Primal, wide);
+    project_residual(lane, gated, p.output, x, InputBasis::Primal, wide);
 }
 
 void TextContext::attn_merge_output(const BlockParameters& w, Tensor& x,
                                     std::span<const float* const> partials, const Tensor& gate,
                                     Phase ph) {
+    attn_merge_output(member_lane(), w, x, partials, gate, ph);
+}
+
+void TextContext::attn_merge_output(const IssueLane& lane, const BlockParameters& w, Tensor& x,
+                                    std::span<const float* const> partials, const Tensor& gate,
+                                    Phase ph) {
     const auto& p            = std::get<AttentionParameters>(w.mixer);
-    const TextConfig& config = layer_config();
-    const TensorShare& share = stage_runtime_->tensor_parallel->shares[tensor_rank_];
+    const TextConfig& config = layer_config(lane.index);
+    const TensorShare& share = stage_runtime_->tensor_parallel->shares[lane.index];
     const int T              = x.ne[1];
     const auto heads = static_cast<std::int32_t>(share.query_head_end - share.query_head_begin);
     const auto head_dim      = dimension(config.attention->head_dim);
-    Tensor a = workspace::matrix(work_, DType::BF16, head_dim * heads, T).view({head_dim, heads, T});
+    Tensor a = workspace::matrix(lane.scratch, DType::BF16, head_dim * heads, T).view({head_dim, heads, T});
     Tensor gated = a.view({head_dim * heads, T});
     const bool wide = wide_residual_verification(ph, row_width(T), row_width(T));
     if (rotated(p.output.hadamard_signs)) {
         // As attn_mix: the ungated output, gated and rotated in one pass.
         ops::causal_attention_merge_partials(
             partials, static_cast<std::int32_t>(config.attention->num_attention_heads), T,
-            static_cast<std::int32_t>(share.query_head_begin), nullptr, a, ctx_.stream);
-        ops::sigmoid_mul_hadamard(gate, a, p.output.hadamard_signs, gated, ctx_.stream);
-        project_residual(gated, p.output, x, InputBasis::Rotated, wide);
+            static_cast<std::int32_t>(share.query_head_begin), nullptr, a, lane.stream);
+        ops::sigmoid_mul_hadamard(gate, a, p.output.hadamard_signs, gated, lane.stream);
+        project_residual(lane, gated, p.output, x, InputBasis::Rotated, wide);
         return;
     }
     ops::causal_attention_merge_partials(
         partials, static_cast<std::int32_t>(config.attention->num_attention_heads), T,
-        static_cast<std::int32_t>(share.query_head_begin), &gate, a, ctx_.stream);
-    project_residual(gated, p.output, x, InputBasis::Primal, wide);
+        static_cast<std::int32_t>(share.query_head_begin), &gate, a, lane.stream);
+    project_residual(lane, gated, p.output, x, InputBasis::Primal, wide);
 }
 
 void TextContext::project_residual(const Tensor& input, const LinearParameters& p, Tensor& x,
                                    InputBasis basis, bool wide_verification) {
-    if (residual_partial_ == nullptr) {
-        project_add(input, p, x, work_, ctx_.stream, basis, wide_verification);
+    project_residual(member_lane(), input, p, x, basis, wide_verification);
+}
+
+void TextContext::project_residual(const IssueLane& lane, const Tensor& input,
+                                   const LinearParameters& p, Tensor& x, InputBasis basis,
+                                   bool wide_verification) {
+    if (lane.residual_partial == nullptr) {
+        project_add(input, p, x, lane.scratch, lane.stream, basis, wide_verification);
         return;
     }
-    auto scope     = work_.scope();
-    const Tensor v = rotated_input(input, p.hadamard_signs, work_, ctx_.stream, basis);
-    ops::linear(v, p.weight, *residual_partial_, residual_projection_policy(p, wide_verification),
-                work_, ctx_.stream);
+    auto scope     = lane.scratch.scope();
+    const Tensor v = rotated_input(input, p.hadamard_signs, lane.scratch, lane.stream, basis);
+    ops::linear(v, p.weight, *lane.residual_partial, residual_projection_policy(p, wide_verification),
+                lane.scratch, lane.stream);
 }
 
 void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase ph) {
+    gdn_mix(member_lane(), w, x, gidx, ph);
+}
+
+void TextContext::gdn_mix(const IssueLane& lane, const BlockParameters& w, Tensor& x, int gidx,
+                          Phase ph) {
     const auto& p                = std::get<GdnParameters>(w.mixer);
-    cudaStream_t s               = ctx_.stream;
+    cudaStream_t s               = lane.stream;
     const int T                  = x.ne[1];
-    const TextConfig& config     = layer_config();
+    const TextConfig& config     = layer_config(lane.index);
 
     // A tensor-parallel rank gates every head, as one device would, and keeps its own.
-    const auto control = workspace::gdn_control(work_, config_, T);
+    const auto control = workspace::gdn_control(lane.scratch, config_, T);
     Tensor h           = control.hidden;
     Tensor g           = control.g;
     Tensor beta        = control.beta;
     const InputBasis projection_basis = gdn_norm_control(x, w.input_norm, config.rms_norm_eps, p,
-                                                         h, g, beta, work_, ctx_.execution_view());
+                                                         h, g, beta, lane.scratch, lane.execution_view);
     if (&config != &config_) {
         const auto heads     = static_cast<std::size_t>(config.gdn->linear_num_value_heads);
         const auto all_heads = static_cast<std::size_t>(config_.gdn->linear_num_value_heads);
         // The rank's value heads follow its first key head's.
         const auto first = static_cast<std::size_t>(
-                               stage_runtime_->tensor_parallel->shares[tensor_rank_].key_head_begin) *
+                               stage_runtime_->tensor_parallel->shares[lane.index].key_head_begin) *
                            (all_heads / config_.gdn->linear_num_key_heads);
         const auto own_gates = [&](const Tensor& all) {
-            Tensor own = work_.alloc(DType::FP32, {static_cast<std::int32_t>(heads), T});
+            Tensor own = lane.scratch.alloc(DType::FP32, {static_cast<std::int32_t>(heads), T});
             CUDA_CHECK(cudaMemcpy2DAsync(own.data, heads * sizeof(float),
                                          static_cast<const float*>(all.data) + first,
                                          all_heads * sizeof(float), heads * sizeof(float),
@@ -1772,14 +1818,14 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
         beta = own_gates(beta);
     }
 
-    const auto projection = workspace::gdn_projection(work_, config, T);
+    const auto projection = workspace::gdn_projection(lane.scratch, config, T);
     Tensor z  = projection.output_gate.view({dimension(config.gdn->linear_value_head_dim),
                                              dimension(config.gdn->linear_num_value_heads), T});
     Tensor qc = projection.query;
     Tensor kc = projection.key;
     Tensor vc = projection.value;
     if (ph == Phase::Verify) {
-        if (active_sequence_batch_ == 0 || active_linear_state_source_slots_ == nullptr) {
+        if (active_sequence_batch_ == 0 || lane.control[4] == nullptr) {
             throw std::logic_error(
                 "Verify GDN requires an explicit sequence batch and state slots");
         }
@@ -1800,40 +1846,40 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
             vc.view({dimension(config.gdn->value_width()), width, active_sequence_batch_});
         Tensor gate_output =
             z.view({dimension(config.gdn->value_width()), width, active_sequence_batch_});
-        const GdnStateRef gdn_pool = gdn_state(static_cast<std::uint32_t>(gidx));
+        const GdnStateRef gdn_pool = gdn_state(lane.index, static_cast<std::uint32_t>(gidx));
         Tensor conv_states         = gdn_pool.pool->layer_view(gdn_pool.local).conv;
-        const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
+        const Tensor valid = lane.control[3] != nullptr ? *lane.control[3] : Tensor{};
         if (gdn_state_action_ == GdnStateAction::RecordForReplay) {
             if (replay_records_ == nullptr) {
                 throw std::logic_error("Replay-record GDN has no record storage");
             }
             GdnReplayRecordLayer records =
-                replay_layer(static_cast<std::uint32_t>(gidx), active_sequence_batch_, width);
+                replay_layer(lane.index, static_cast<std::uint32_t>(gidx), active_sequence_batch_, width);
             gdn_projection_record(projection_input, p, *config.gdn, conv_states, valid,
-                                  *active_linear_state_source_slots_, records.conv, query_output,
-                                  key_output, value_output, gate_output, work_, s,
+                                  *lane.control[4], records.conv, query_output,
+                                  key_output, value_output, gate_output, lane.scratch, s,
                                   projection_basis);
         } else {
             gdn_projection_snapshot(
                 projection_input, p, *config.gdn, conv_states, valid,
-                *active_linear_state_source_slots_, *active_linear_state_destination_slots_,
-                query_output, key_output, value_output, gate_output, work_, s, projection_basis);
+                *lane.control[4], *lane.control[5],
+                query_output, key_output, value_output, gate_output, lane.scratch, s, projection_basis);
         }
     } else {
-        Tensor qkv    = workspace::gdn_prefill_conv(work_, config, T);
+        Tensor qkv    = workspace::gdn_prefill_conv(lane.scratch, config, T);
         Tensor z_flat = z.view({dimension(config.gdn->value_width()), T});
-        gdn_projection(h, p, qkv, z_flat, work_, s, projection_basis);
-        const GdnStateRef gdn_pool = gdn_state(static_cast<std::uint32_t>(gidx));
+        gdn_projection(h, p, qkv, z_flat, lane.scratch, s, projection_basis);
+        const GdnStateRef gdn_pool = gdn_state(lane.index, static_cast<std::uint32_t>(gidx));
         if (!active_segments_.empty()) {
             for (const SegmentBinding& segment : active_segments_) {
-                auto scope = work_.scope();
+                auto scope = lane.scratch.scope();
                 const Tensor conv_state_in =
                     gdn_pool.pool->conv_slot(gdn_pool.local, segment.state_source_slot);
                 // A branch block keeps no state: its convolution window goes to scratch.
                 Tensor conv_state_out =
                     segment.state_destination_slot >= 0
                         ? gdn_pool.pool->conv_slot(gdn_pool.local, segment.state_destination_slot)
-                        : work_.alloc(conv_state_in.dtype,
+                        : lane.scratch.alloc(conv_state_in.dtype,
                                       {conv_state_in.ne[0], conv_state_in.ne[1]});
                 Tensor q_segment = qc.slice(1, segment.column, segment.columns);
                 Tensor k_segment = kc.slice(1, segment.column, segment.columns);
@@ -1879,11 +1925,11 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
 
     Tensor vv = vc.view({dimension(config.gdn->linear_value_head_dim),
                          dimension(config.gdn->linear_num_value_heads), T});
-    Tensor o  = workspace::gdn_recurrent_output(work_, config, T)
+    Tensor o  = workspace::gdn_recurrent_output(lane.scratch, config, T)
                    .view({dimension(config.gdn->linear_value_head_dim),
                           dimension(config.gdn->linear_num_value_heads), T});
     if (ph == Phase::Verify) {
-        const GdnStateRef recurrent_pool = gdn_state(static_cast<std::uint32_t>(gidx));
+        const GdnStateRef recurrent_pool = gdn_state(lane.index, static_cast<std::uint32_t>(gidx));
         Tensor recurrent_states  = recurrent_pool.pool->layer_view(recurrent_pool.local).recurrent;
         const std::int32_t width = active_sequence_width_;
         Tensor q_batch           = q_recurrent.view({dimension(config.gdn->linear_key_head_dim),
@@ -1902,28 +1948,28 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
         Tensor out_batch =
             o.view({dimension(config.gdn->linear_value_head_dim),
                     dimension(config.gdn->linear_num_value_heads), width, active_sequence_batch_});
-        const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
+        const Tensor valid = lane.control[3] != nullptr ? *lane.control[3] : Tensor{};
         if (gdn_state_action_ == GdnStateAction::RecordForReplay) {
             GdnReplayRecordLayer records =
-                replay_layer(static_cast<std::uint32_t>(gidx), active_sequence_batch_, width);
+                replay_layer(lane.index, static_cast<std::uint32_t>(gidx), active_sequence_batch_, width);
             ops::gated_delta_net_replay_record(
                 q_batch, k_batch, v_batch, g_batch, beta_batch,
                 static_cast<float>(
                     1.0 / std::sqrt(static_cast<double>(config.gdn->linear_key_head_dim))),
-                recurrent_states, valid, *active_linear_state_source_slots_, records.key,
+                recurrent_states, valid, *lane.control[4], records.key,
                 records.value, records.gate, out_batch, s);
         } else {
             ops::gated_delta_net_batch_update(
                 q_batch, k_batch, v_batch, g_batch, beta_batch,
                 static_cast<float>(
                     1.0 / std::sqrt(static_cast<double>(config.gdn->linear_key_head_dim))),
-                /*normalize_qk=*/true, recurrent_states, *active_linear_state_source_slots_,
-                *active_linear_state_destination_slots_, out_batch, s);
+                /*normalize_qk=*/true, recurrent_states, *lane.control[4],
+                *lane.control[5], out_batch, s);
         }
     } else if (!active_segments_.empty()) {
-        const GdnStateRef recurrent_pool = gdn_state(static_cast<std::uint32_t>(gidx));
+        const GdnStateRef recurrent_pool = gdn_state(lane.index, static_cast<std::uint32_t>(gidx));
         for (const SegmentBinding& segment : active_segments_) {
-            auto scope = work_.scope();
+            auto scope = lane.scratch.scope();
             const Tensor recurrent_state_in =
                 recurrent_pool.pool->recurrent_slot(recurrent_pool.local, segment.state_source_slot);
             // A branch block starts from the state its read's prompt left and keeps nothing.
@@ -1931,7 +1977,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                 segment.state_destination_slot >= 0
                     ? recurrent_pool.pool->recurrent_slot(recurrent_pool.local,
                                                           segment.state_destination_slot)
-                    : work_.alloc(recurrent_state_in.dtype,
+                    : lane.scratch.alloc(recurrent_state_in.dtype,
                                   {recurrent_state_in.ne[0], recurrent_state_in.ne[1],
                                    recurrent_state_in.ne[2]});
             Tensor o_segment = o.slice(2, segment.column, segment.columns);
@@ -1943,11 +1989,11 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                 beta.slice(1, segment.column, segment.columns),
                 static_cast<float>(
                     1.0 / std::sqrt(static_cast<double>(config.gdn->linear_key_head_dim))),
-                /*normalize_qk=*/true, work_, recurrent_state_in, recurrent_state_out, o_segment,
+                /*normalize_qk=*/true, lane.scratch, recurrent_state_in, recurrent_state_out, o_segment,
                 s);
         }
     } else if (gdn_live_taps_ != 0) {
-        const GdnStateRef recurrent_pool = gdn_state(static_cast<std::uint32_t>(gidx));
+        const GdnStateRef recurrent_pool = gdn_state(lane.index, static_cast<std::uint32_t>(gidx));
         const float scale                = static_cast<float>(
             1.0 / std::sqrt(static_cast<double>(config.gdn->linear_key_head_dim)));
         std::int32_t begin = 0;
@@ -1959,18 +2005,18 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                 tap == 0 ? linear_state_source_slot_ : gdn_taps_[tap - 1].state_slot;
             const std::int32_t out_slot =
                 last ? linear_state_destination_slot_ : gdn_taps_[tap].state_slot;
-            auto scope       = work_.scope();
+            auto scope       = lane.scratch.scope();
             Tensor state_in  = recurrent_pool.pool->recurrent_slot(recurrent_pool.local, in_slot);
             Tensor state_out = recurrent_pool.pool->recurrent_slot(recurrent_pool.local, out_slot);
             Tensor o_part    = o.slice(2, begin, n);
             ops::gated_delta_net(q_recurrent.slice(2, begin, n), k_recurrent.slice(2, begin, n),
                                  vv.slice(2, begin, n), g.slice(1, begin, n),
-                                 beta.slice(1, begin, n), scale, /*normalize_qk=*/true, work_,
+                                 beta.slice(1, begin, n), scale, /*normalize_qk=*/true, lane.scratch,
                                  state_in, state_out, o_part, s);
             begin = end;
         }
     } else {
-        const GdnStateRef recurrent_pool = gdn_state(static_cast<std::uint32_t>(gidx));
+        const GdnStateRef recurrent_pool = gdn_state(lane.index, static_cast<std::uint32_t>(gidx));
         Tensor recurrent_state_in =
             recurrent_pool.pool->recurrent_slot(recurrent_pool.local, linear_state_source_slot_);
         Tensor recurrent_state_out = recurrent_pool.pool->recurrent_slot(
@@ -1979,21 +2025,21 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
             q_recurrent, k_recurrent, vv, g, beta,
             static_cast<float>(1.0 /
                                std::sqrt(static_cast<double>(config.gdn->linear_key_head_dim))),
-            /*normalize_qk=*/true, work_, recurrent_state_in, recurrent_state_out, o, s);
+            /*normalize_qk=*/true, lane.scratch, recurrent_state_in, recurrent_state_out, o, s);
     }
 
-    Tensor on = workspace::gdn_normalized_output(work_, config, T)
+    Tensor on = workspace::gdn_normalized_output(lane.scratch, config, T)
                     .view({dimension(config.gdn->linear_value_head_dim),
                            dimension(config.gdn->linear_num_value_heads), T});
     Tensor normalized = on.view({dimension(config.gdn->value_width()), T});
     if (rotated(p.output.hadamard_signs)) {
         ops::gated_rmsnorm_hadamard(o, p.norm, z, config.rms_norm_eps, p.output.hadamard_signs,
                                     normalized, s);
-        project_residual(normalized, p.output, x, InputBasis::Rotated, false);
+        project_residual(lane, normalized, p.output, x, InputBasis::Rotated, false);
         return;
     }
     ops::gated_rmsnorm(o, p.norm, z, ops::GateActivation::Silu, config.rms_norm_eps, on, s);
-    project_residual(normalized, p.output, x, InputBasis::Primal,
+    project_residual(lane, normalized, p.output, x, InputBasis::Primal,
                      wide_residual_verification(ph, row_width(T), row_width(T)));
 }
 
@@ -2005,13 +2051,18 @@ ops::SparseMoeHints TextContext::next_projection_hints(int layer) const {
 
 void TextContext::mlp_tail(const BlockParameters& weights, Tensor& x, Phase phase,
                            const ops::SparseMoeHints& hints) {
-    const TextConfig& config = layer_config();
-    Tensor h                 = workspace::post_mixer_hidden(work_, config, x.ne[1]);
+    mlp_tail(member_lane(), weights, x, phase, hints);
+}
+
+void TextContext::mlp_tail(const IssueLane& lane, const BlockParameters& weights, Tensor& x,
+                           Phase phase, const ops::SparseMoeHints& hints) {
+    const TextConfig& config = layer_config(lane.index);
+    Tensor h                 = workspace::post_mixer_hidden(lane.scratch, config, x.ne[1]);
     if (const Tensor* signs = ffn_input_signs(weights.ffn)) {
         ops::rmsnorm_hadamard(x, weights.post_attention_norm, config.rms_norm_eps, true, *signs, h,
-                              ctx_.stream);
-        ffn(h, weights.ffn, x, hints, work_, ctx_.stream, false, phase == Phase::Verify,
-            InputBasis::Rotated, false, experts_, nullptr, residual_partial_);
+                              lane.stream);
+        ffn(h, weights.ffn, x, hints, lane.scratch, lane.stream, false, phase == Phase::Verify,
+            InputBasis::Rotated, false, experts_, nullptr, lane.residual_partial);
         return;
     }
     // The integer gate_up route normalises while it quantises, so the BF16 normed row never exists:
@@ -2029,17 +2080,17 @@ void TextContext::mlp_tail(const BlockParameters& weights, Tensor& x, Phase phas
     if (fused_int8) {
         // The share writes the row it is given and the all-reduce sums those shares, so a deferred
         // norm has nowhere to go here. Refuse the combination instead of answering from x.
-        if (residual_partial_ != nullptr) {
+        if (lane.residual_partial != nullptr) {
             throw std::logic_error("FFN: the fused int8 input norm has no tensor-parallel share");
         }
         const InputNorm norm{&weights.post_attention_norm, config.rms_norm_eps};
-        ffn(x, weights.ffn, x, hints, work_, ctx_.stream, false, phase == Phase::Verify,
+        ffn(x, weights.ffn, x, hints, lane.scratch, lane.stream, false, phase == Phase::Verify,
             InputBasis::Primal, wide, experts_, &norm, nullptr);
         return;
     }
-    ops::rmsnorm(x, weights.post_attention_norm, config.rms_norm_eps, true, h, ctx_.stream);
-    ffn(h, weights.ffn, x, hints, work_, ctx_.stream, false, phase == Phase::Verify,
-        InputBasis::Primal, wide, experts_, nullptr, residual_partial_);
+    ops::rmsnorm(x, weights.post_attention_norm, config.rms_norm_eps, true, h, lane.stream);
+    ffn(h, weights.ffn, x, hints, lane.scratch, lane.stream, false, phase == Phase::Verify,
+        InputBasis::Primal, wide, experts_, nullptr, lane.residual_partial);
 }
 
 void TextContext::embed_input(const Tensor& ids, Tensor& x, cudaStream_t stream) {
@@ -2049,12 +2100,17 @@ void TextContext::embed_input(const Tensor& ids, Tensor& x, cudaStream_t stream)
 
 void TextContext::steer(ops::SteerResidualStep step, std::uint32_t site, std::int32_t layer,
                         Tensor& x) {
+    steer(member_lane(), step, site, layer, x);
+}
+
+void TextContext::steer(const IssueLane& lane, ops::SteerResidualStep step, std::uint32_t site,
+                        std::int32_t layer, Tensor& x) {
     if (steering_ == nullptr) { return; }
     const bool add_vector = step == ops::SteerResidualStep::Write && layer >= 0 &&
                             static_cast<std::size_t>(layer) < steering_->steered_layers.size() &&
                             steering_->steered_layers[static_cast<std::size_t>(layer)] != 0;
     if (steering_->adapters == 0 && !add_vector) { return; }
-    const SteeringRank& rank = steering_->ranks.at(ctx_.active_rank());
+    const SteeringRank& rank = steering_->ranks.at(lane.index);
     const auto hidden        = dimension(config_.hidden_size);
     Tensor factors;
     ops::SteerResidualLanes lanes;
@@ -2068,19 +2124,23 @@ void TextContext::steer(ops::SteerResidualStep step, std::uint32_t site, std::in
             lanes.rows = *active_column_rows_;
         } else {
             lanes.rows =
-                active_kv_table_rows_ != nullptr ? *active_kv_table_rows_ : io_.text_kv_table_row;
+                lane.control[2] != nullptr ? *lane.control[2] : io_.text_kv_table_row;
             lanes.row_width = row_width(x.ne[1]);
         }
     }
     const Tensor vector = add_vector ? rank.vectors.slice(1, layer, 1).view({hidden}) : Tensor{};
     Tensor measures     = rank.measures;
-    ops::steer_residual(step, x, rank.directions, factors, lanes, measures, vector, ctx_.stream);
+    ops::steer_residual(step, x, rank.directions, factors, lanes, measures, vector, lane.stream);
 }
 
 TextContext::GdnShard TextContext::gdn_shard(std::uint32_t layer) const {
+    return gdn_shard(tensor_rank_, layer);
+}
+
+TextContext::GdnShard TextContext::gdn_shard(std::size_t rank, std::uint32_t layer) const {
     if (stage_runtime_ == nullptr) { return {0, layer}; }
     // Every rank holds its share of every layer.
-    if (stage_runtime_->tensor_parallel) { return {tensor_rank_, layer}; }
+    if (stage_runtime_->tensor_parallel) { return {rank, layer}; }
     // The shard holding a layer is the last one that starts at or before it.
     for (std::size_t shard = stage_runtime_->state.size(); shard-- > 0;) {
         if (stage_runtime_->state_first_layer[shard] <= layer) {
@@ -2091,17 +2151,26 @@ TextContext::GdnShard TextContext::gdn_shard(std::uint32_t layer) const {
 }
 
 TextContext::GdnStateRef TextContext::gdn_state(std::uint32_t layer) const {
+    return gdn_state(tensor_rank_, layer);
+}
+
+TextContext::GdnStateRef TextContext::gdn_state(std::size_t rank, std::uint32_t layer) const {
     if (stage_runtime_ == nullptr) { return {&state_, layer}; }
-    const GdnShard located = gdn_shard(layer);
+    const GdnShard located = gdn_shard(rank, layer);
     return {stage_runtime_->state[located.shard], located.local};
 }
 
 GdnReplayRecordLayer TextContext::replay_layer(std::uint32_t layer, std::int32_t batch,
                                                std::int32_t width) const {
+    return replay_layer(tensor_rank_, layer, batch, width);
+}
+
+GdnReplayRecordLayer TextContext::replay_layer(std::size_t rank, std::uint32_t layer,
+                                               std::int32_t batch, std::int32_t width) const {
     if (stage_runtime_ == nullptr || stage_runtime_->replay.empty()) {
         return replay_records_->layer(static_cast<std::int32_t>(layer), batch, width);
     }
-    const GdnShard located = gdn_shard(layer);
+    const GdnShard located = gdn_shard(rank, layer);
     return stage_runtime_->replay[located.shard]->layer(static_cast<std::int32_t>(located.local),
                                                         batch, width);
 }
@@ -2197,6 +2266,216 @@ private:
     std::array<const Tensor*, kControlTensors> current_;
     std::array<const Tensor**, kControlTensors> slots_;
 };
+
+// NINFER_TP_PARALLEL_ISSUE=1 issues one decode layer's ranks from one host thread each (three
+// external workers plus the calling thread) instead of switching the context and the workspace
+// between ranks and launching each rank's whole segment in turn. =0, the default, is the serial
+// path unchanged. See docs/ninfer_tp_parallel_issue_impl_2026-11-16.md for the measurements.
+bool parallel_issue_enabled() {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("NINFER_TP_PARALLEL_ISSUE");
+        if (raw == nullptr || *raw == '\0') { return false; }
+        return std::strtol(raw, nullptr, 10) != 0;
+    }();
+    return enabled;
+}
+
+// Host workers that issue one rank each while the calling thread issues another, so a layer's ranks
+// are launched at the same time instead of one rank's whole segment after another's. The phases of
+// one decode are tens of microseconds apart, so the workers spin between runs and sleep once they
+// have been idle for a while. run() waits for every job before it returns: that join is the fence
+// between one phase and the next, and it is what keeps the two phases' host-side state (exchange
+// slots, counters) ordered exactly as the serial path orders them.
+//
+// Runs are serialized, so two engines that issue passes at the same time take turns rather than
+// sharing the job slot. This is deliberately not core/cpu_spin_pool: that pool is not re-entrant and
+// the code these workers run (ops, ffn) may reach for it for host experts.
+class IssueWorkers {
+public:
+    static IssueWorkers& instance() {
+        static IssueWorkers workers;
+        return workers;
+    }
+
+    // Runs job(i) for every i < count; job(0) runs on the calling thread. Rethrows the first
+    // failure after every job has returned.
+    template <class Job>
+    void run(std::size_t count, Job&& job) {
+        if (count <= 1) {
+            job(0);
+            return;
+        }
+        std::lock_guard<std::mutex> turn(run_mutex_);
+        count_       = count;
+        job_context_ = const_cast<void*>(static_cast<const void*>(&job));
+        job_call_    = [](void* context, std::size_t index) {
+            (*static_cast<std::remove_cv_t<std::remove_reference_t<Job>>*>(context))(index);
+        };
+        failure_ = nullptr;
+        next_.store(1, std::memory_order_relaxed);
+        jobs_done_.store(0, std::memory_order_relaxed);
+        finished_.store(0, std::memory_order_relaxed);
+        const std::uint64_t generation = generation_.load(std::memory_order_relaxed) + 1;
+        generation_.store(generation, std::memory_order_release);
+        cvar_.notify_all();
+        invoke(0);
+        while (finished_.load(std::memory_order_acquire) != generation) { spin_hint(); }
+        job_call_    = nullptr;
+        job_context_ = nullptr;
+        if (failure_ != nullptr) {
+            std::exception_ptr failure = failure_;
+            failure_                   = nullptr;
+            std::rethrow_exception(failure);
+        }
+    }
+
+    IssueWorkers(const IssueWorkers&)            = delete;
+    IssueWorkers& operator=(const IssueWorkers&) = delete;
+
+private:
+    static constexpr std::size_t kWorkers = 3;
+
+    IssueWorkers() {
+        stop_.store(false, std::memory_order_relaxed);
+        workers_.reserve(kWorkers);
+        for (std::size_t index = 0; index < kWorkers; ++index) {
+            workers_.emplace_back([this] { work(); });
+        }
+    }
+
+    ~IssueWorkers() {
+        stop_.store(true, std::memory_order_relaxed);
+        cvar_.notify_all();
+        for (std::thread& worker : workers_) {
+            if (worker.joinable()) { worker.join(); }
+        }
+    }
+
+    // One job, on whichever thread claims it.
+    void invoke(std::size_t index) {
+        try {
+            job_call_(job_context_, index);
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(failure_mutex_);
+            if (failure_ == nullptr) { failure_ = std::current_exception(); }
+        }
+        const std::size_t done = jobs_done_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (done == count_) {
+            finished_.store(generation_.load(std::memory_order_acquire), std::memory_order_release);
+        }
+    }
+
+    void work() {
+        std::uint64_t seen = 0;
+        for (;;) {
+            std::uint64_t generation = generation_.load(std::memory_order_acquire);
+            if (generation == seen) {
+                for (int spin = 0; spin < 5000; ++spin) {
+                    if (stop_.load(std::memory_order_relaxed)) { return; }
+                    generation = generation_.load(std::memory_order_acquire);
+                    if (generation != seen) { break; }
+                    spin_hint();
+                }
+            }
+            if (generation == seen) {
+                std::unique_lock<std::mutex> lock(wait_mutex_);
+                cvar_.wait(lock, [&] {
+                    return generation_.load(std::memory_order_acquire) != seen ||
+                           stop_.load(std::memory_order_relaxed);
+                });
+                if (stop_.load(std::memory_order_relaxed)) { return; }
+                generation = generation_.load(std::memory_order_acquire);
+            }
+            if (generation == seen) { continue; }
+            seen = generation;
+            for (;;) {
+                const std::size_t index = next_.fetch_add(1, std::memory_order_acq_rel);
+                if (index >= count_) { break; }
+                invoke(index);
+            }
+        }
+    }
+
+    std::vector<std::thread> workers_;
+    std::mutex run_mutex_;      // one run at a time
+    std::mutex wait_mutex_;     // guards the idle wait
+    std::condition_variable cvar_;
+    std::mutex failure_mutex_;
+    std::exception_ptr failure_;
+    void (*job_call_)(void*, std::size_t) = nullptr;
+    void* job_context_                    = nullptr;
+    std::size_t count_                    = 0;
+    alignas(64) std::atomic<std::uint64_t> generation_{0};
+    alignas(64) std::atomic<std::size_t> next_{0};
+    alignas(64) std::atomic<std::size_t> jobs_done_{0};
+    alignas(64) std::atomic<std::uint64_t> finished_{0};
+    alignas(64) std::atomic<bool> stop_{false};
+};
+
+IssueWorkers& issue_workers() { return IssueWorkers::instance(); }
+
+// The order a layer's ranks are issued on the host. The host launches one rank's segment after
+// another; the rank issued last starts its kernels last unless the GPU queue has absorbed the
+// difference. =1 reverses the order, which turns the question "is the 50 us QPN start skew host
+// launch order?" into an experiment: the skew should change hands to rank 0. =2 rotates the start
+// by one rank per issue phase, a control in which the delay stays but its owner changes.
+// NINFER_TP_RANK_ORDER, default 0 (rank 0 first, last rank last -- the order every pass has used).
+enum class RankIssueOrder { Ascending, Descending, Rotating };
+
+RankIssueOrder rank_issue_order() {
+    static const RankIssueOrder order = [] {
+        const char* raw = std::getenv("NINFER_TP_RANK_ORDER");
+        if (raw == nullptr || *raw == '\0') { return RankIssueOrder::Ascending; }
+        const long value = std::strtol(raw, nullptr, 10);
+        if (value == 1) { return RankIssueOrder::Descending; }
+        if (value == 2) { return RankIssueOrder::Rotating; }
+        return RankIssueOrder::Ascending;
+    }();
+    return order;
+}
+
+// Diagnostic: microseconds slept between two ranks' steps of one issue phase. A skew that is set by
+// launch order grows when this delay exceeds the per-rank issue time; a skew the GPU queue absorbs
+// does not. NINFER_TP_ISSUE_GAP_US, default 0 (no delay).
+std::uint32_t rank_issue_gap_us() {
+    static const std::uint32_t gap = [] {
+        const char* raw = std::getenv("NINFER_TP_ISSUE_GAP_US");
+        if (raw == nullptr || *raw == '\0') { return std::uint32_t{0}; }
+        const long value = std::strtol(raw, nullptr, 10);
+        return value > 0 ? static_cast<std::uint32_t>(value) : std::uint32_t{0};
+    }();
+    return gap;
+}
+
+// Calls step(rank) once per rank in the configured order. `rotation` is where a rotating order
+// starts, and callers advance a counter once per step so consecutive phases begin at different
+// ranks. `paced` inserts rank_issue_gap_us() between steps; only the phase whose launches are being
+// studied asks for it.
+template <class Step>
+void for_each_issued_rank(std::size_t ranks, std::size_t rotation, bool paced, const Step& step) {
+    if (ranks == 0) { return; }
+    const std::uint32_t gap = paced ? rank_issue_gap_us() : 0;
+    const auto issue        = [&](std::size_t rank, bool first) {
+        if (gap != 0 && !first) {
+            std::this_thread::sleep_for(std::chrono::microseconds(gap));
+        }
+        step(rank);
+    };
+    const RankIssueOrder order = rank_issue_order();
+    if (order == RankIssueOrder::Ascending) {
+        for (std::size_t rank = 0; rank < ranks; ++rank) { issue(rank, rank == 0); }
+        return;
+    }
+    if (order == RankIssueOrder::Descending) {
+        for (std::size_t i = 0; i < ranks; ++i) { issue(ranks - 1 - i, i == 0); }
+        return;
+    }
+    std::size_t rank = rotation % ranks;
+    for (std::size_t i = 0; i < ranks; ++i) {
+        issue(rank, i == 0);
+        if (++rank == ranks) { rank = 0; }
+    }
+}
 
 // A later stage's DFlash taps, taken in that stage's memory: each tapped layer's output is copied
 // into its own [hidden, columns] slab of `staging`, in the order of the link's layers, and leaves
@@ -2390,6 +2669,10 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
     const std::uint32_t slot = runtime.next_slot;
     runtime.next_slot = (slot + 1U) % static_cast<std::uint32_t>(runtime.forward.front().slots());
 
+    // Where a rotating NINFER_TP_RANK_ORDER starts each issue phase: advanced once per phase, so a
+    // rank is the last one launched only every `ranks` phases.
+    std::size_t issue_rotation = 0;
+
     // The control tensors, packed as for pipeline stages.
     const std::array<const Tensor**, kControlTensors> slots = {
         &active_cache_positions_,           &active_rope_positions_,
@@ -2479,6 +2762,19 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
         }
     }
 
+    // Parallel issue (NINFER_TP_PARALLEL_ISSUE): one host thread per rank. A lane holds a
+    // non-owning view of the rest of its rank's workspace and its rank's stream, so a worker never
+    // touches the serial path's switches -- the context's active-rank aliases, the arena's bump
+    // pointer, the active control pointers -- and the two modes share one layer body.
+    //
+    // Off for prompt chunks in pieces (their exchange side streams are the serial path's), for a
+    // K/V-only pass (it issues one rank at a time by design) and when host experts are in play:
+    // ffn() reaches for core/cpu_spin_pool there, which is not re-entrant.
+    bool parallel = false;
+    std::vector<std::unique_ptr<WorkspaceArena>> lane_arenas;
+    std::vector<IssueLane> lanes;
+    std::vector<std::size_t> lane_offsets(ranks, 0);
+
     // Issues `share` for rank `rank` on its device, against its scratch, control and replica.
     const auto on_rank = [&](std::size_t rank, const auto& share) {
         std::optional<ScopedDeviceRank> device_guard;
@@ -2490,9 +2786,17 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
             control_guard.emplace(current, replicas[rank].control, slots);
         }
         tensor_rank_ = rank;
+        IssueLane lane{ctx_.stream,
+                       ctx_.execution_view(),
+                       work_,
+                       rank,
+                       {*slots[0], *slots[1], *slots[2], *slots[3], *slots[4], *slots[5]},
+                       residual_partial_,
+                       attention_partial_,
+                       attention_gate_};
         try {
             auto scope = work_.scope();
-            share(replicas[rank].x);
+            share(lane);
         } catch (...) {
             tensor_rank_        = 0;
             residual_partial_   = nullptr;
@@ -2502,6 +2806,35 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
         }
         tensor_rank_ = 0;
     };
+
+    // Runs `step(lane)` for every rank: one host thread per rank when the pass issues in parallel,
+    // rank by rank on this thread otherwise. Returns after every step has returned on the host,
+    // which is the fence between one phase and the next.
+    const auto issue_ranks = [&](const auto& step) {
+        if (!parallel) {
+            for (std::size_t rank = 0; rank < ranks; ++rank) { on_rank(rank, step); }
+            return;
+        }
+        issue_workers().run(ranks, [&](std::size_t rank) {
+            RankBinding binding(ctx_, rank);
+            // The serial path opens the same scope inside on_rank: one layer's scratch is released
+            // when the step ends, so a lane's bump pointer is back where the pass left it.
+            auto scope = lanes[rank].scratch.scope();
+            step(lanes[rank]);
+        });
+    };
+
+    // One issue phase over every rank. NINFER_TP_RANK_ORDER reorders the serial path only (it is a
+    // probe: see docs/ninfer_tp_issue_skew_2026-11-16.md); with one thread per rank there is no
+    // launch order across ranks to reorder.
+    const auto scan_ranks = [&](const auto& step, bool paced) {
+        if (parallel) {
+            issue_ranks(step);
+            return;
+        }
+        const std::size_t rotation = issue_rotation++;
+        for_each_issued_rank(ranks, rotation, paced, [&](std::size_t rank) { on_rank(rank, step); });
+    };
     // One exchange: ranks [0, contributors) project into their partials, every replica adds them.
     // A prompt chunk's partials cross host memory as `--tensor-parallel-prompt-partials` says.
     const TensorParallelPartials partials =
@@ -2510,34 +2843,34 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
     const auto exchange_step   = [&](std::size_t contributors, const auto& share) {
         const std::size_t exchange_slot = next_exchange;
         next_exchange ^= 1U;
-        for (std::size_t rank = 0; rank < ranks; ++rank) {
-            on_rank(rank, [&](Tensor& replica) {
-                const bool contributes = rank < contributors;
-                if (contributes) {
-                    Tensor partial(exchange.partial(rank, exchange_slot), DType::FP32,
-                                   {x.ne[0], x.ne[1]});
-                    residual_partial_ = &partial;
-                    share(rank, replica);
-                    residual_partial_ = nullptr;
-                }
-                exchange.publish(rank, exchange_slot, contributes ? partial_bytes : 0,
-                                 replica.data, ctx_.stream, TensorParallelSum::AddBf16, {},
-                                 partials);
-            });
-        }
-        for (std::size_t rank = 0; rank < ranks; ++rank) {
-            on_rank(rank, [&](Tensor& replica) {
-                exchange.reduce(rank, exchange_slot, static_cast<__nv_bfloat16*>(replica.data),
-                                values, contributors, ctx_.stream, TensorParallelSum::AddBf16, {},
-                                partials);
-            });
-        }
-        for (std::size_t rank = 0; rank < ranks; ++rank) {
-            on_rank(rank, [&](Tensor& replica) {
-                exchange.complete(rank, exchange_slot, replica.data, values, ctx_.stream,
-                                  TensorParallelSum::AddBf16, {}, partials);
-            });
-        }
+        // The phase whose launches set each rank's QPN start times: this is the one the issue-order
+        // probe paces (NINFER_TP_ISSUE_GAP_US) and the one that matters for the skew.
+        const auto publish = [&](IssueLane& lane) {
+            const std::size_t rank = lane.index;
+            const bool contributes = rank < contributors;
+            if (contributes) {
+                Tensor partial(exchange.partial(rank, exchange_slot), DType::FP32,
+                               {x.ne[0], x.ne[1]});
+                lane.residual_partial = &partial;
+                share(lane, replicas[rank].x);
+                lane.residual_partial = nullptr;
+            }
+            exchange.publish(rank, exchange_slot, contributes ? partial_bytes : 0,
+                             replicas[rank].x.data, lane.stream, TensorParallelSum::AddBf16, {},
+                             partials);
+        };
+        const auto reduce = [&](IssueLane& lane) {
+            exchange.reduce(lane.index, exchange_slot,
+                            static_cast<__nv_bfloat16*>(replicas[lane.index].x.data), values,
+                            contributors, lane.stream, TensorParallelSum::AddBf16, {}, partials);
+        };
+        const auto complete = [&](IssueLane& lane) {
+            exchange.complete(lane.index, exchange_slot, replicas[lane.index].x.data, values,
+                              lane.stream, TensorParallelSum::AddBf16, {}, partials);
+        };
+        scan_ranks(publish, true);
+        scan_ranks(reduce, false);
+        scan_ranks(complete, false);
     };
 
     // A text prompt chunk runs each exchange in pieces of whole 64-column blocks: a piece's
@@ -2629,18 +2962,29 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
                 const bool contributes = rank < contributors;
                 Tensor sub             = replicas[rank].x.slice(1, piece.column, piece.columns);
                 tensor_rank_           = rank;
+                IssueLane lane{ctx_.stream,
+                               ctx_.execution_view(),
+                               work_,
+                               rank,
+                               {*slots[0], *slots[1], *slots[2], *slots[3], *slots[4],
+                                *slots[5]},
+                               residual_partial_,
+                               attention_partial_,
+                               attention_gate_};
                 try {
                     auto scope = work_.scope();
                     if (contributes) {
                         Tensor partial(exchange.partial(rank, exchange_slot) + offset, DType::FP32,
                                        {x.ne[0], piece.columns});
-                        residual_partial_ = &partial;
-                        share(rank, sub);
-                        residual_partial_ = nullptr;
+                        lane.residual_partial = &partial;
+                        share(lane, sub);
+                        lane.residual_partial = nullptr;
                     }
                 } catch (...) {
-                    tensor_rank_      = 0;
-                    residual_partial_ = nullptr;
+                    tensor_rank_        = 0;
+                    residual_partial_   = nullptr;
+                    attention_partial_  = nullptr;
+                    attention_gate_     = nullptr;
                     throw;
                 }
                 tensor_rank_            = 0;
@@ -2680,12 +3024,36 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
         }
     };
 
+    // The pass's issue lanes, one per rank, opened now that every pass-long allocation has been
+    // made: a lane hands out scratch from where that rank's serial offset stands, and the serial
+    // path keeps allocating from the same place whenever a phase is not parallel (its scopes are
+    // balanced, so the two never overlap live allocations).
+    if (parallel_issue_enabled() && pieces.empty() && experts_ == nullptr) {
+        parallel = true;
+        work_.retain_lane_peaks(ranks);
+        lane_arenas.reserve(ranks);
+        lanes.reserve(ranks);
+        for (std::size_t rank = 0; rank < ranks; ++rank) {
+            lane_offsets[rank] = work_.rank_offset(rank);
+            lane_arenas.push_back(std::make_unique<WorkspaceArena>(work_.rank_free_storage(rank)));
+            const RankView view = ctx_.rank_view(rank);
+            lanes.push_back(IssueLane{view.stream,
+                                      view.execution_view(ctx_.rank(rank).multiprocessor_count()),
+                                      *lane_arenas.back(),
+                                      rank,
+                                      rank == 0 ? current : replicas[rank].control,
+                                      nullptr,
+                                      nullptr,
+                                      nullptr});
+        }
+    }
+
     // Every replica edits its own residual the same way after each exchange, so they stay equal.
     const auto steer_replicas = [&](ops::SteerResidualStep step, std::uint32_t site,
                                     std::int32_t vector_layer) {
-        for (std::size_t rank = 0; rank < ranks; ++rank) {
-            on_rank(rank, [&](Tensor& replica) { steer(step, site, vector_layer, replica); });
-        }
+        issue_ranks([&](IssueLane& lane) {
+            steer(lane, step, site, vector_layer, replicas[lane.index].x);
+        });
     };
     steer_replicas(ops::SteerResidualStep::Measure, 0, -1);
 
@@ -2718,7 +3086,7 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
         const std::size_t holders = positions ? ranks : attention_ranks;
         if (pieces.empty()) {
             for (std::size_t rank = 0; rank < holders; ++rank) {
-                on_rank(rank, [&](Tensor& replica) { share(rank, replica); });
+                on_rank(rank, [&](IssueLane& lane) { share(lane, replicas[rank].x); });
             }
             return;
         }
@@ -2740,9 +3108,18 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
                 }
                 Tensor sub   = replicas[rank].x.slice(1, piece.column, piece.columns);
                 tensor_rank_ = rank;
+                IssueLane lane{ctx_.stream,
+                               ctx_.execution_view(),
+                               work_,
+                               rank,
+                               {*slots[0], *slots[1], *slots[2], *slots[3], *slots[4],
+                                *slots[5]},
+                               residual_partial_,
+                               attention_partial_,
+                               attention_gate_};
                 try {
                     auto scope = work_.scope();
-                    share(rank, sub);
+                    share(lane, sub);
                 } catch (...) {
                     tensor_rank_ = 0;
                     throw;
@@ -2763,8 +3140,8 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
                 CUDA_CHECK(cudaStreamWaitEvent(entry_stream, layer_ready_[layer], 0));
             }
             if (kv_only_last && layer + 1 == layers) {
-                kv_only_layer([&](std::size_t rank, Tensor& replica) {
-                    attn_mix(block(rank), replica, compact, ph, true);
+                kv_only_layer([&](const IssueLane& lane, Tensor& replica) {
+                    attn_mix(lane, block(lane.index), replica, compact, ph, true);
                 });
                 continue;
             }
@@ -2782,37 +3159,37 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
                 if (gather_bytes > exchange.slot_bytes()) {
                     throw std::runtime_error("a position-split attention exceeds its links");
                 }
-                for (std::size_t rank = 0; rank < ranks; ++rank) {
-                    on_rank(rank, [&](Tensor& replica) {
-                        attention_partial_ = exchange.partial(rank, gather_slot);
-                        attention_gate_    = &attention_gates[rank];
-                        attn_mix(block(rank), replica, compact, ph);
-                        attention_partial_ = nullptr;
-                        attention_gate_    = nullptr;
-                        exchange.publish_whole(rank, gather_slot, gather_bytes, ctx_.stream);
-                    });
-                }
-                exchange_step(ranks, [&](std::size_t rank, Tensor& replica) {
+                issue_ranks([&](IssueLane& lane) {
+                    const std::size_t rank = lane.index;
+                    lane.attention_partial = exchange.partial(rank, gather_slot);
+                    lane.attention_gate    = &attention_gates[rank];
+                    attn_mix(lane, block(rank), replicas[rank].x, compact, ph);
+                    lane.attention_partial = nullptr;
+                    lane.attention_gate    = nullptr;
+                    exchange.publish_whole(rank, gather_slot, gather_bytes, lane.stream);
+                });
+                exchange_step(ranks, [&](const IssueLane& lane, Tensor& replica) {
+                    const std::size_t rank = lane.index;
                     std::array<const float*, ops::kCausalAttentionMaximumMergeRanks> parts{};
                     exchange.gather(rank, gather_slot, gather_bytes,
-                                    std::span<const float*>(parts.data(), ranks), ctx_.stream);
-                    attn_merge_output(block(rank), replica,
+                                    std::span<const float*>(parts.data(), ranks), lane.stream);
+                    attn_merge_output(lane, block(rank), replica,
                                       std::span<const float* const>(parts.data(), ranks),
                                       attention_gates[rank], ph);
                 });
             } else if (full) {
-                run_step(attention_ranks, [&](std::size_t rank, Tensor& replica) {
-                    attn_mix(block(rank), replica, compact, ph);
+                run_step(attention_ranks, [&](const IssueLane& lane, Tensor& replica) {
+                    attn_mix(lane, block(lane.index), replica, compact, ph);
                 });
             } else {
-                run_step(ranks, [&](std::size_t rank, Tensor& replica) {
-                    gdn_mix(block(rank), replica, compact, ph);
+                run_step(ranks, [&](const IssueLane& lane, Tensor& replica) {
+                    gdn_mix(lane, block(lane.index), replica, compact, ph);
                 });
             }
             steer_replicas(ops::SteerResidualStep::Write, mixer_steering_site(layer), -1);
-            run_step(ranks, [&](std::size_t rank, Tensor& replica) {
-                mlp_tail(block(rank), replica, ph,
-                         rank == 0 && layer + 1 < layers
+            run_step(ranks, [&](const IssueLane& lane, Tensor& replica) {
+                mlp_tail(lane, block(lane.index), replica, ph,
+                         lane.index == 0 && layer + 1 < layers
                              ? next_projection_hints(static_cast<int>(layer))
                              : ops::SparseMoeHints{});
             });
@@ -2841,6 +3218,13 @@ void TextContext::run_tensor_parallel(Tensor& x, Phase ph, Tap& tap) {
     for (std::size_t rank = 1; rank < ranks; ++rank) {
         tp.joined[rank - 1].record(ctx_.stream_for_rank(rank));
         tp.joined[rank - 1].wait(entry_stream);
+    }
+    // A lane's high-water mark is its own object's, so hand the arena what the phase reached: the
+    // per-rank workspace report must not silently lose the scratch a lane handed out.
+    if (parallel) {
+        for (std::size_t rank = 0; rank < ranks; ++rank) {
+            work_.report_lane_peak(rank, lane_offsets[rank] + lanes[rank].scratch.peak_used());
+        }
     }
     layer_ready_ = {};
 }

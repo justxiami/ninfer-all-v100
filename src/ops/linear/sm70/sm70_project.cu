@@ -3,15 +3,22 @@
 #include "core/device_launch.h"
 #include "core/layout.h"
 #include "core/qtype.h"
+#include "core/tensor_parallel.h"
 #include "ops/common/math.cuh"
 #include "ops/linear/sm70/sm70_dequantize.h"
 #include "ops/linear/sm70/sm70_epilogue.cuh"
 #include "ops/linear/sm70/sm70_gemm.cuh"
 #include "ops/linear/sm70/sm70_integer.h"
 #include "ops/linear/sm70/sm70_small.h"
+#include "ops/linear/nvfp4/nvfp4_volta_qpn_launch.h"
+#include "ops/linear/q8/q58_qpn_launch.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
+#include <string>
 
 namespace ninfer::ops::detail::sm70 {
 namespace {
@@ -161,7 +168,13 @@ bool covered_format(QType format, std::int32_t k) {
 }
 
 bool covers(const Weight& w, std::int32_t tokens) {
-    return enabled() && tokens >= 1 && covered_format(w.qtype, w.k) && dequantizable(w);
+    if (!enabled() || tokens < 1 || !covered_format(w.qtype, w.k)) { return false; }
+    // A prepacked NVFP4 weight is deliberately not `dequantizable`: its bytes are in the QPN
+    // fragment order only the packed GEMM reads. It still belongs to this route -- project_for
+    // hands it to packed_project, which issues <=32-token QPN launches (and refuses destinations
+    // the QPN epilogue cannot write, rather than letting a native route read permuted bytes).
+    if (w.qtype == QType::NVFP4 && w.layout == QuantLayout::VoltaQpnPrepacked) { return true; }
+    return dequantizable(w);
 }
 
 std::size_t covered_bytes(QType format, std::int32_t max_rows, std::int32_t k,
@@ -197,10 +210,162 @@ Activation prepare_direct(const Tensor& x) {
     return small_direct(x);
 }
 
+
+namespace {
+// [port 2026-11-16] The local V100 fork's NVFP4 QPN decode GEMM (docs/
+// ninfer_all_decode_attribution_2026-11-16.md): upstream's small-T route is a SIMT kernel at ~4.6x
+// the DRAM floor, this one is the card's tensor-core rate. Gated to the destination shape
+// linear.cpp builds (one contiguous BF16 plane, nothing accumulated, no FP32 partial) so the
+// ported kernel writes exactly the bytes the small-T route would have written; every other caller
+// keeps the original route. NINFER_QPN=0 disables it.
+bool qpn_env_enabled() {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("NINFER_QPN");
+        return !(raw != nullptr && raw[0] == '0' && raw[1] == '\0');
+    }();
+    return enabled;
+}
+
+void qpn_trace(const char* what, const Weight& w, const Activation& x) {
+    if (std::getenv("NINFER_QPN_LOG") == nullptr) { return; }
+    // NINFER_QPN_LOG=2 logs every call, including prefill widths, so the reason histogram can be
+    // taken over a whole request; =1 keeps the old 24-line decode-only head.
+    const char* mode = std::getenv("NINFER_QPN_LOG");
+    static std::atomic<int> lines{0};
+    if (mode != nullptr && mode[0] == '2') {
+        if (lines.fetch_add(1) >= 40000) { return; }
+    } else {
+        if (x.tokens > 8) { return; }
+        if (lines.fetch_add(1) >= 24) { return; }
+    }
+    std::fprintf(stderr,
+                 "[qpn] %-18s n=%d k=%d t=%d qtype=%d layout=%d sdt=%d grp=%d div=%p divrows=%d "
+                 "wsd=%.7g bf16=%p data=%p dsts=%s\n",
+                 what, w.n, w.k, x.tokens, static_cast<int>(w.qtype),
+                 static_cast<int>(w.layout), static_cast<int>(w.scale_dtype), w.group,
+                 w.weight_divisors, w.weight_divisor_rows,
+                 static_cast<double>(w.weight_scale_divisor), static_cast<const void*>(x.bf16),
+                 static_cast<const void*>(x.data), "n/a");
+}
+
+// 0 = not this route, 1 = NVFP4 QPN, 2 = Q8/Q4 QPN (the QPN2 family's three members).
+int qpn_route(const Activation& x, const Weight& w, std::span<const Destination> d) {
+    const char* reason = nullptr;
+    if (!qpn_env_enabled()) { reason = "env-off"; }
+    else if (x.bf16 == nullptr) { reason = "no-bf16"; }
+    else if (x.tokens < 1) { reason = "tokens"; }
+    else if (d.size() != 1) { reason = "dests"; }
+    else if ((d.front().data == nullptr) == (d.front().fp32 == nullptr)) {
+        reason = "dest-shape";
+    } else if (d.front().row_begin != 0 || d.front().row_offset != 0 || d.front().rows != w.n ||
+               d.front().leading != w.n) {
+        reason = "dest-geom";
+    }
+    if (reason != nullptr) { qpn_trace(reason, w, x); return 0; }
+
+    if (w.qtype == QType::NVFP4) {
+        // QPN's schedule covers T<=32; the sm70 small-T activation keeps its BF16 pointer up to
+        // that width when a workspace is present (a two-lane mtp4 decode carries T=10, past the
+        // direct route's 8, which is why this bound is the kernel's and not kSmallDirectTokens).
+        if (x.tokens > kNvfp4VoltaQpnMaxTokens) { qpn_trace("tokens", w, x); return 0; }
+        // Checkpoint-native, or load-time prepacked into the packed kernel's fragment order
+        // (NINFER_QPN_PREPACK). Both read as QPN; which kernel the launch picks is `w.layout`.
+        if (w.layout != QuantLayout::BlockScaleK16M128x4 &&
+            w.layout != QuantLayout::VoltaQpnPrepacked) {
+            qpn_trace("layout", w, x);
+            return 0;
+        }
+        if (w.weight_divisors != nullptr && w.weight_divisor_rows != w.n) {
+            qpn_trace("multi-src", w, x);
+            return 0;
+        }
+        if (!(w.weight_scale_divisor > 0.0F)) { qpn_trace("divisor", w, x); return 0; }
+        if (!nvfp4_volta_qpn_supported(w.n, w.k, x.tokens)) {
+            qpn_trace("unsupported", w, x);
+            return 0;
+        }
+        qpn_trace("ACCEPT-nvfp4", w, x);
+        return 1;
+    }
+    if (w.qtype == QType::Q8_G32_FP16 || w.qtype == QType::Q4_G64_FP16) {
+        if (!v100_qpn_q48_supported(w, x.tokens)) { qpn_trace("q48-unsupported", w, x); return 0; }
+        qpn_trace("ACCEPT-q48", w, x);
+        return 2;
+    }
+    qpn_trace("qtype", w, x);
+    return 0;
+}
+
+// A call wider than the QPN schedule takes, or one the single-shot route declines, on a weight
+// whose bytes are in the packed fragment order (NINFER_QPN_PREPACK). Only the packed QPN kernel
+// reads that order, so the call is issued as consecutive <=32-token QPN launches -- what the local
+// V100 fork does for every wide prompt -- and a destination the QPN epilogue cannot write is
+// refused rather than handed to the dequantize route, which would read permuted bytes.
+void packed_project(const Activation& x, const Weight& w,
+                    std::span<const Destination> destinations, cudaStream_t stream) {
+    const Destination only = destinations.size() == 1 ? destinations.front() : Destination{};
+    const bool eligible =
+        destinations.size() == 1 && x.bf16 != nullptr && x.tokens >= 1 &&
+        ((only.data == nullptr) != (only.fp32 == nullptr)) && only.row_begin == 0 &&
+        only.row_offset == 0 && only.rows == w.n && only.leading == w.n &&
+        nvfp4_volta_qpn_supported(w.n, w.k, kNvfp4VoltaQpnMaxTokens);
+    if (!eligible) {
+        throw std::runtime_error(
+            "a QPN-prepacked NVFP4 weight (n=" + std::to_string(w.n) + ", k=" +
+            std::to_string(w.k) + ", t=" + std::to_string(x.tokens) +
+            ") reached a route that reads its permuted bytes; NINFER_QPN_PREPACK needs a single "
+            "plain destination on a QPN-scheduled shape");
+    }
+    for (std::int32_t first = 0; first < x.tokens; first += kNvfp4VoltaQpnMaxTokens) {
+        const std::int32_t active = std::min(kNvfp4VoltaQpnMaxTokens, x.tokens - first);
+        const auto* slice =
+            x.bf16 + static_cast<std::size_t>(first) * static_cast<std::size_t>(w.k);
+        const std::size_t skip =
+            static_cast<std::size_t>(first) * static_cast<std::size_t>(only.leading);
+        if (only.fp32 != nullptr) {
+            nvfp4_volta_qpn_project_direct_fp32(slice, w, only.fp32 + skip, w.n, w.k, active,
+                                                only.accumulate, stream);
+        } else {
+            nvfp4_volta_qpn_project_direct(slice, w, only.data + skip, w.n, w.k, active,
+                                           only.accumulate, stream);
+        }
+    }
+}
+
+} // namespace
+
 void project_for(const Activation& x, const Weight& w, std::span<const Destination> destinations,
                  cudaStream_t stream) {
     if (x.codes != nullptr && w.qtype == QType::T2_G128_FP16) {
         integer_project(x, w, destinations, stream);
+    } else if (const int route = qpn_route(x, w, destinations); route != 0) {
+        const Destination& only = destinations.front();
+        if (route == 2) {
+            v100_qpn_q48_project(x.bf16, w, only.fp32 != nullptr ? static_cast<void*>(only.fp32)
+                                                                 : static_cast<void*>(only.data),
+                                 only.fp32 != nullptr, only.accumulate, w.n, w.k, x.tokens,
+                                 stream);
+        } else if (only.fp32 != nullptr) {
+            // NINFER_QPN_PUSH: where this FP32 plane is a tensor-parallel exchange's partial, the
+            // epilogue also stores the partial's words into the exchange's rows, so the other
+            // ranks' reduces poll data that is already on their cards instead of waiting for this
+            // rank's publish event (docs/ninfer_tp_push_impl_2026-11-16.md). The lookup answers
+            // only for an exchange that reduces exactly these values as words, and the push is off
+            // by default, so every other caller keeps the plain store.
+            TensorParallelPushTargets push{};
+            const bool pushed =
+                !only.accumulate && x.tokens <= kNvfp4VoltaQpnRowsPerTile &&
+                ::ninfer::tensor_parallel_partial_push(
+                    only.fp32, static_cast<std::size_t>(w.n) * static_cast<std::size_t>(x.tokens),
+                    push);
+            nvfp4_volta_qpn_project_direct_fp32(x.bf16, w, only.fp32, w.n, w.k, x.tokens,
+                                                only.accumulate, stream, pushed ? &push : nullptr);
+        } else {
+            nvfp4_volta_qpn_project_direct(x.bf16, w, only.data, w.n, w.k, x.tokens,
+                                           only.accumulate, stream);
+        }
+    } else if (w.layout == QuantLayout::VoltaQpnPrepacked) {
+        packed_project(x, w, destinations, stream);
     } else if (takes(x.tokens)) {
         project(x, w, destinations, stream);
     } else {
@@ -210,6 +375,12 @@ void project_for(const Activation& x, const Weight& w, std::span<const Destinati
 
 void swiglu_for(const Activation& x, const Weight& gate, const Weight* up, Tensor& out,
                 cudaStream_t stream) {
+    if (gate.layout == QuantLayout::VoltaQpnPrepacked ||
+        (up != nullptr && up->layout == QuantLayout::VoltaQpnPrepacked)) {
+        // The loader refuses to prepack a weight consumed as a SwiGLU parent, so reaching here
+        // means a caller built one that way; the dequantize route would read permuted bytes.
+        throw std::runtime_error("a QPN-prepacked NVFP4 weight reached the SwiGLU route");
+    }
     if (x.codes != nullptr && gate.qtype == QType::T2_G128_FP16) {
         integer_swiglu(x, gate, up, out, stream);
     } else if (takes(x.tokens)) {

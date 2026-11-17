@@ -232,7 +232,8 @@ DeviceArena::~DeviceArena() {
 DeviceArena::DeviceArena(DeviceArena&& other) noexcept
     : base_(other.base_), cap_(other.cap_), off_(other.off_), peak_(other.peak_),
       owns_(other.owns_), owned_base_(other.owned_base_), ranks_(std::move(other.ranks_)),
-      active_rank_(other.active_rank_) {
+      active_rank_(other.active_rank_), lane_peaks_(std::move(other.lane_peaks_)),
+      lane_peak_count_(other.lane_peak_count_) {
     other.base_        = nullptr;
     other.cap_         = 0;
     other.off_         = 0;
@@ -241,6 +242,7 @@ DeviceArena::DeviceArena(DeviceArena&& other) noexcept
     other.owned_base_  = nullptr;
     other.ranks_.clear();
     other.active_rank_ = 0;
+    other.lane_peak_count_ = 0;
 }
 
 DeviceArena& DeviceArena::operator=(DeviceArena&& other) noexcept {
@@ -256,6 +258,8 @@ DeviceArena& DeviceArena::operator=(DeviceArena&& other) noexcept {
 
     ranks_       = std::move(other.ranks_);
     active_rank_ = other.active_rank_;
+    lane_peaks_  = std::move(other.lane_peaks_);
+    lane_peak_count_ = other.lane_peak_count_;
 
     other.base_        = nullptr;
     other.cap_         = 0;
@@ -265,6 +269,7 @@ DeviceArena& DeviceArena::operator=(DeviceArena&& other) noexcept {
     other.owned_base_  = nullptr;
     other.ranks_.clear();
     other.active_rank_ = 0;
+    other.lane_peak_count_ = 0;
     return *this;
 }
 
@@ -307,6 +312,9 @@ DeviceArena::Scope DeviceArena::scope() noexcept { return Scope(*this); }
 void DeviceArena::reset() noexcept {
     off_ = 0;
     for (RankBacking& backing : ranks_) { backing.off = 0; }
+    for (std::size_t rank = 0; rank < lane_peak_count_; ++rank) {
+        lane_peaks_[rank].store(0, std::memory_order_relaxed);
+    }
 }
 
 void* DeviceArena::base() const noexcept { return base_; }
@@ -317,7 +325,12 @@ std::size_t DeviceArena::capacity() const noexcept { return cap_; }
 
 std::size_t DeviceArena::peak_used() const noexcept { return peak_; }
 
-void DeviceArena::reset_peak() noexcept { peak_ = off_; }
+void DeviceArena::reset_peak() noexcept {
+    peak_ = off_;
+    for (std::size_t rank = 0; rank < lane_peak_count_; ++rank) {
+        lane_peaks_[rank].store(0, std::memory_order_relaxed);
+    }
+}
 
 void DeviceArena::store_active_rank() noexcept {
     if (active_rank_ < ranks_.size()) {
@@ -370,15 +383,81 @@ std::size_t DeviceArena::rank_count() const noexcept {
 }
 
 std::size_t DeviceArena::peak_used_for_rank(std::size_t rank) const {
+    std::size_t peak = 0;
     if (ranks_.empty()) {
         if (rank != 0) { throw std::out_of_range("arena has no storage for that pipeline rank"); }
-        return peak_;
+        peak = peak_;
+    } else {
+        if (rank >= ranks_.size()) {
+            throw std::out_of_range("arena has no storage for that pipeline rank");
+        }
+        // The active rank's live counters have not been written back yet.
+        peak = rank == active_rank_ ? peak_ : ranks_[rank].peak;
+    }
+    // A lane allocates from its own view of the rank's storage, so its high-water mark only exists
+    // in the entry it reported.
+    if (lane_peaks_ != nullptr && rank < lane_peak_count_) {
+        const std::size_t lane = lane_peaks_[rank].load(std::memory_order_relaxed);
+        if (lane > peak) { peak = lane; }
+    }
+    return peak;
+}
+
+DeviceSpan DeviceArena::rank_free_storage(std::size_t rank) const {
+    if (ranks_.empty()) {
+        if (rank != 0) { throw std::out_of_range("arena has no storage for that pipeline rank"); }
+        if (base_ == nullptr) { throw std::runtime_error("DeviceArena has no backing allocation"); }
+        return DeviceSpan{static_cast<unsigned char*>(base_) + off_, cap_ - off_};
     }
     if (rank >= ranks_.size()) {
         throw std::out_of_range("arena has no storage for that pipeline rank");
     }
-    // The active rank's live counters have not been written back yet.
-    return rank == active_rank_ ? peak_ : ranks_[rank].peak;
+    if (rank == active_rank_) {
+        if (base_ == nullptr) { throw std::runtime_error("DeviceArena has no backing allocation"); }
+        return DeviceSpan{static_cast<unsigned char*>(base_) + off_, cap_ - off_};
+    }
+    const RankBacking& backing = ranks_[rank];
+    if (backing.base == nullptr || backing.off > backing.cap) {
+        throw std::runtime_error("DeviceArena has no backing allocation for that pipeline rank");
+    }
+    return DeviceSpan{static_cast<unsigned char*>(backing.base) + backing.off,
+                      backing.cap - backing.off};
+}
+
+std::size_t DeviceArena::rank_offset(std::size_t rank) const {
+    if (ranks_.empty()) {
+        if (rank != 0) { throw std::out_of_range("arena has no storage for that pipeline rank"); }
+        return off_;
+    }
+    if (rank >= ranks_.size()) {
+        throw std::out_of_range("arena has no storage for that pipeline rank");
+    }
+    return rank == active_rank_ ? off_ : ranks_[rank].off;
+}
+
+void DeviceArena::retain_lane_peaks(std::size_t ranks) {
+    if (ranks <= lane_peak_count_) { return; }
+    std::unique_ptr<std::atomic<std::size_t>[]> grown(new std::atomic<std::size_t>[ranks]);
+    for (std::size_t i = 0; i < ranks; ++i) {
+        const std::size_t previous =
+            lane_peaks_ != nullptr && i < lane_peak_count_
+                ? lane_peaks_[i].load(std::memory_order_relaxed)
+                : 0;
+        grown[i].store(previous, std::memory_order_relaxed);
+    }
+    lane_peaks_       = std::move(grown);
+    lane_peak_count_  = ranks;
+}
+
+void DeviceArena::report_lane_peak(std::size_t rank, std::size_t peak) noexcept {
+    if (lane_peaks_ == nullptr || rank >= lane_peak_count_) { return; }
+    std::size_t seen = lane_peaks_[rank].load(std::memory_order_relaxed);
+    while (peak > seen &&
+           !lane_peaks_[rank].compare_exchange_weak(seen, peak, std::memory_order_relaxed,
+                                                   std::memory_order_relaxed)) {
+        // `seen` is refreshed by a failed exchange; loop until this peak is recorded or a higher one
+        // is already there.
+    }
 }
 
 ScopedArenaRank::ScopedArenaRank(DeviceArena& arena, std::size_t rank)
