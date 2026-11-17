@@ -6,6 +6,7 @@
 #include "ninfer/ops/linear.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/linear/nvfp4/nvfp4_volta_qpn_launch.h"
+#include "ops/linear/q8/q58_qpn_launch.h"
 
 #include <algorithm>
 #include <array>
@@ -86,6 +87,37 @@ void project_parts(const Tensor& x, const PartProjectionWeights& weights,
         if (groupable && nvfp4_volta_qpn_project_grouped(static_cast<const __nv_bfloat16*>(x.data),
                                                          group.data(), weights.parts.size(),
                                                          x.ne[0], columns, stream, &workspace)) {
+            return;
+        }
+    }
+    // NINFER_Q8_GROUPED: the same one-launch idea for Q8 parts -- a dense MTP module's four
+    // attention-input shards share this activation and this k, so they cross as one grid exactly as
+    // the NVFP4 shards above do. Off by default; each part keeps its own rows of its own
+    // destination, the kernel body and its reduction are unchanged, and the launcher refuses any
+    // part the per-part loop would not itself have taken.
+    if (weights.parts.size() >= 2 && weights.parts.size() <= 8 && x.dtype == DType::BF16 &&
+        x.data != nullptr && columns >= 1 && columns <= 8) {
+        std::array<Q8QpnPart, 8> group{};
+        bool groupable = true;
+        for (std::size_t i = 0; i < weights.parts.size(); ++i) {
+            const ProjectionPart& part = weights.parts[i];
+            const Tensor& out          = *outputs[static_cast<std::size_t>(part.output)];
+            // A part is the whole of its destination here (the fused bank's rank shard): a part that
+            // writes a row offset would need its own leading dimension, which this entry does not
+            // carry, and it keeps the per-part loop.
+            if (out.dtype != DType::BF16 || out.data == nullptr || out.ne[1] != columns ||
+                part.row != 0 || out.ne[0] != part.weight.n ||
+                !contiguous_rows(out, part)) {
+                groupable = false;
+                break;
+            }
+            group[i].weight  = &part.weight;
+            group[i].out     = static_cast<__nv_bfloat16*>(out.data);
+            group[i].leading = out.ne[0];
+        }
+        if (groupable &&
+            v100_qpn_q48_project_grouped(static_cast<const __nv_bfloat16*>(x.data), group.data(),
+                                         weights.parts.size(), x.ne[0], columns, stream)) {
             return;
         }
     }

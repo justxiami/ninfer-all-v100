@@ -39,6 +39,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace ninfer::ops::detail {
@@ -64,6 +65,23 @@ inline constexpr std::int32_t kQ48QpnMaxTokensQ4 = 16;
 // divisor index the NVFP4 route passes to its kernel and this one has no use for) and
 // `input_columns` (a permuted-column GGUF matrix, which needs an input gather no route here does).
 [[nodiscard]] bool v100_qpn_q48_supported(const Weight& w, std::int32_t t) noexcept;
+
+// One part of a grouped Q8 decode launch: a weight, the first row of its own destination plane, and
+// that plane's leading dimension. The parts share one activation, one k and one width, which is what
+// lets one grid write all of them (the NVFP4 sibling's Nvfp4QpnPart).
+struct Q8QpnPart {
+    const Weight* weight    = nullptr;
+    __nv_bfloat16* out      = nullptr; // the part's first destination row
+    std::int32_t leading    = 0;       // the destination plane's row stride
+};
+
+// Projects every part in one launch: grid = sum of the parts' ceil(n/32) blocks, each CTA resolving
+// its part from the prefix sums. Returns false when the knob is off or any part is outside the
+// single-shape route's own admission (format, layout, k, width), so the caller keeps its per-part
+// loop. Every output value is the value that part's own launch writes, in the same order.
+[[nodiscard]] bool v100_qpn_q48_project_grouped(const __nv_bfloat16* x, const Q8QpnPart* parts,
+                                               std::size_t count, std::int32_t k, std::int32_t t,
+                                               cudaStream_t stream);
 
 // out[token * n + row] = sum_k w[row, k] * x[token, k] over the whole k axis, BF16 activations.
 //

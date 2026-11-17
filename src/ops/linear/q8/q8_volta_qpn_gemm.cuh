@@ -57,6 +57,23 @@ struct Q8VoltaQpnSchedule {
     static constexpr int kThreads     = kWarps * 32;
 };
 
+// One part of a grouped launch (the NVFP4 sibling's Nvfp4QpnGroup): the part's own planes and
+// destination, and the CTA its rows start at. `n`/`first_block` are the part's output rows and the
+// prefix sum of every earlier part's ceil(n/32) blocks, so a CTA finds its part by comparison alone.
+// All parts of one launch share k, the padded group count, the row-split panel shift and the width.
+struct Q8QpnGroup {
+    const std::uint8_t* codes;
+    const std::uint8_t* scales; // the plane's bytes; the kernel reinterprets them as fp16 scales
+    void* out;                  // the part's first destination row, as the policy's element type
+    std::int32_t n;
+    std::int32_t first_block;
+};
+
+struct Q8QpnGroupList {
+    Q8QpnGroup part[8];
+    std::int32_t count;
+};
+
 // `kTiles` is the number of 8-row A tiles, so T <= 8 * kTiles. Only kTiles=1 is instantiated: the
 // fork measured a two-tile form for the wide output head and it loses (it doubles the MMA work for
 // a second tile the decode shape does not need -- 5115-5658 us against the 32x8 fused route's
@@ -72,7 +89,7 @@ template <int kTiles, int kBlk, class OutputPolicy>
 __global__ __launch_bounds__(Q8VoltaQpnSchedule::kThreads, 8) void q8_volta_qpn_gemm_kernel(
     const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
     const __nv_bfloat16* __restrict__ x, int n, int k, int t, int padded_groups, int panel_shift,
-    OutputPolicy output) {
+    OutputPolicy output, const Q8QpnGroupList group_list = Q8QpnGroupList{}) {
     using S = Q8VoltaQpnSchedule;
     constexpr int kGroupK = Q8RowSplitStorage::kGroupK;
     constexpr int kCodeB  = Q8RowSplitStorage::kCodeBytesPerGroup;
@@ -87,7 +104,23 @@ __global__ __launch_bounds__(Q8VoltaQpnSchedule::kThreads, 8) void q8_volta_qpn_
     const int qp = (lane >> 2) & 3;
     const int r  = (lane & 3) + ((lane & 16) != 0 ? 4 : 0);
 
-    const int col  = static_cast<int>(blockIdx.x) * S::kColsPerCta + qp * 8 + r;
+    // Which of a grouped launch's parts this CTA writes, and where it starts among them. The
+    // single-shape launch passes an empty list and keeps blockIdx.x, so both paths run the same code
+    // from here on -- the same reduction, the same epilogue, only a different destination plane.
+    int part_block = static_cast<int>(blockIdx.x);
+    if (group_list.count != 0) {
+        int part = 0;
+        while (part + 1 < group_list.count && part_block >= group_list.part[part + 1].first_block) {
+            ++part;
+        }
+        part_block -= group_list.part[part].first_block;
+        codes       = group_list.part[part].codes;
+        scales      = group_list.part[part].scales;
+        n           = group_list.part[part].n;
+        output.retarget(group_list.part[part].out, group_list.part[part].n);
+    }
+
+    const int col  = part_block * S::kColsPerCta + qp * 8 + r;
     const int good = col < n;
 
     const int groups = k / kGroupK;
@@ -239,7 +272,7 @@ __global__ __launch_bounds__(Q8VoltaQpnSchedule::kThreads, 8) void q8_volta_qpn_
     for (int e = static_cast<int>(threadIdx.x); e < kOut; e += S::kThreads) {
         const int row  = e / S::kColsPerCta;
         const int cl   = e % S::kColsPerCta;
-        const int ocol = static_cast<int>(blockIdx.x) * S::kColsPerCta + cl;
+        const int ocol = part_block * S::kColsPerCta + cl;
         if (row < t && ocol < n) {
             float v = 0.0f;
 #pragma unroll

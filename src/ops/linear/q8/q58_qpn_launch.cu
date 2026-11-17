@@ -10,6 +10,8 @@
 
 #include <cuda_bf16.h>
 
+#include <cstring>
+
 #include <stdexcept>
 
 namespace ninfer::ops::detail {
@@ -74,6 +76,19 @@ void launch_q4_arm(const Q48Planes& p, OutputPolicy output, cudaStream_t stream)
                                                                 p.panel_shift, output);
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+// NINFER_Q8_GROUPED: a layer's Q8 shards that share this activation, its k and the decode width
+// cross as one launch instead of one each -- what the production fork does with a fused n=3584 bank
+// (its `w8_rowsplit_gemm_simt grid=448`). Off by default; every part keeps its own rows of its own
+// destination and the kernel body is unchanged, so the outputs are the per-part launches' outputs.
+bool q8_grouped_enabled() {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("NINFER_Q8_GROUPED");
+        return raw != nullptr && raw[0] != '\0' && std::strcmp(raw, "0") != 0 &&
+               std::strcmp(raw, "off") != 0;
+    }();
+    return enabled;
 }
 
 } // namespace
@@ -180,6 +195,51 @@ void v100_qpn_q48_project(const __nv_bfloat16* x, const Weight& w, void* out, bo
             launch_q4_arm(p, VoltaQpnBf16Output{plane, n}, stream);
         }
     }
+}
+
+bool v100_qpn_q48_project_grouped(const __nv_bfloat16* x, const Q8QpnPart* parts,
+                                   std::size_t count, std::int32_t k, std::int32_t t,
+                                   cudaStream_t stream) {
+    if (!q8_grouped_enabled() || x == nullptr || parts == nullptr || count < 2 || count > 8 ||
+        k <= 0 || t <= 0) {
+        return false;
+    }
+    constexpr int kCols = Q8VoltaQpnSchedule::kColsPerCta;
+    Q8QpnGroupList list{};
+    std::int32_t first_block = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const Weight* weight = parts[i].weight;
+        if (weight == nullptr || parts[i].out == nullptr || parts[i].leading <= 0) { return false; }
+        if (weight->qtype != QType::Q8_G32_FP16 || weight->k != k) { return false; }
+        // The single-shape route's own admission, so a part this launch takes is one the per-part
+        // loop would also have taken (format, layout, scales, padded geometry, width).
+        if (!v100_qpn_q48_supported(*weight, t)) { return false; }
+        if (parts[i].leading < weight->n) { return false; }
+        list.part[i].codes       = static_cast<const std::uint8_t*>(weight->qdata);
+        list.part[i].scales      = static_cast<const std::uint8_t*>(weight->scales);
+        list.part[i].out         = parts[i].out;
+        list.part[i].n           = weight->n;
+        list.part[i].first_block = first_block;
+        first_block += static_cast<std::int32_t>((weight->n + kCols - 1) / kCols);
+    }
+    list.count = static_cast<std::int32_t>(count);
+    // One activation plane, one k and one width for every part; the per-part row pitch is each
+    // part's own (a part is its destination's whole width here, which the caller checks).
+    const Weight& first  = *parts[0].weight;
+    const std::int32_t groups_per_row = first.padded_shape[1] / Q8RowSplitStorage::kGroupK;
+    const std::int32_t panel_shift    = row_split_panel_shift(first.layout);
+    for (std::size_t i = 1; i < count; ++i) {
+        const Weight& w = *parts[i].weight;
+        if (w.padded_shape[1] != first.padded_shape[1] || w.layout != first.layout) { return false; }
+    }
+    q8_volta_qpn_gemm_kernel<1, kQpnGroupBlock, VoltaQpnBf16Output>
+        <<<static_cast<unsigned>(first_block), Q8VoltaQpnSchedule::kThreads, 0, stream>>>(
+            list.part[0].codes, list.part[0].scales, x, list.part[0].n, k, t, groups_per_row,
+            panel_shift, VoltaQpnBf16Output{static_cast<__nv_bfloat16*>(list.part[0].out),
+                                            list.part[0].n},
+            list);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
 #endif // NINFER_TIER_VOLTA

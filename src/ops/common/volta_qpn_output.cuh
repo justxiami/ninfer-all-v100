@@ -38,6 +38,12 @@ struct VoltaQpnBf16Output {
         data[static_cast<std::int64_t>(token) * leading + parent_row] =
             __float2bfloat16_rn(value);
     }
+    // A grouped launch gives each part its own destination plane; the single-shape launch never
+    // calls this. The store arithmetic above is unchanged either way.
+    __device__ __forceinline__ void retarget(void* plane, std::int32_t n) {
+        data    = static_cast<__nv_bfloat16*>(plane);
+        leading = n;
+    }
 };
 
 // out[token, parent_row] += value in BF16: the residual stream's `linear_add` destination.
@@ -50,6 +56,12 @@ struct VoltaQpnBf16AccumOutput {
         auto* p = data + static_cast<std::int64_t>(token) * leading + parent_row;
         *p      = residual_add_bf16(value, *p);
     }
+    // A grouped launch gives each part its own destination plane; the single-shape launch never
+    // calls this. The store arithmetic above is unchanged either way.
+    __device__ __forceinline__ void retarget(void* plane, std::int32_t n) {
+        data    = static_cast<__nv_bfloat16*>(plane);
+        leading = n;
+    }
 };
 
 // out[token, parent_row] = value, unrounded: a tensor-parallel rank's partial sum.
@@ -61,6 +73,12 @@ struct VoltaQpnFp32Output {
                                          float value) const {
         data[static_cast<std::int64_t>(token) * leading + parent_row] = value;
     }
+    // A grouped launch gives each part its own destination plane; the single-shape launch never
+    // calls this. The store arithmetic above is unchanged either way.
+    __device__ __forceinline__ void retarget(void* plane, std::int32_t n) {
+        data    = static_cast<float*>(plane);
+        leading = n;
+    }
 };
 
 // out[token, parent_row] += value, unrounded: a partial sum accumulated across parents or ranks.
@@ -71,6 +89,12 @@ struct VoltaQpnFp32AccumOutput {
     __device__ __forceinline__ void store(std::int32_t parent_row, std::int32_t token,
                                          float value) const {
         data[static_cast<std::int64_t>(token) * leading + parent_row] += value;
+    }
+    // A grouped launch gives each part its own destination plane; the single-shape launch never
+    // calls this. The store arithmetic above is unchanged either way.
+    __device__ __forceinline__ void retarget(void* plane, std::int32_t n) {
+        data    = static_cast<float*>(plane);
+        leading = n;
     }
 };
 
