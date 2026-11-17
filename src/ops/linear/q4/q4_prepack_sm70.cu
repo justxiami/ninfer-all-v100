@@ -38,7 +38,9 @@ enum class Q4PrepackScope { Off, Head };
 Q4PrepackScope q4_prepack_scope() {
     static const Q4PrepackScope scope = [] {
         const char* raw = std::getenv("NINFER_Q4_PREPACK");
-        if (raw == nullptr || raw[0] == '\0') { return Q4PrepackScope::Off; }
+        // Default on: measured -0.17 ms/round on the draft head and byte-identical (R3 W32 + verify).
+        // NINFER_Q4_PREPACK=0 restores the row-split order.
+        if (raw == nullptr || raw[0] == '\0') { return Q4PrepackScope::Head; }
         if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "off") == 0) { return Q4PrepackScope::Off; }
         return Q4PrepackScope::Head;
     }();

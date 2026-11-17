@@ -106,9 +106,10 @@ bool q8_prepack_enabled() {
 // bytes per group. Off by default.
 bool q4_prepack_enabled() {
     static const bool enabled = [] {
+        // Default on: measured -0.17 ms/round and byte-identical (R3 W32 + verify).
         const char* raw = std::getenv("NINFER_Q4_PREPACK");
-        return raw != nullptr && raw[0] != '\0' && std::strcmp(raw, "0") != 0 &&
-               std::strcmp(raw, "off") != 0;
+        if (raw == nullptr || raw[0] == '\0') { return true; }
+        return std::strcmp(raw, "0") != 0 && std::strcmp(raw, "off") != 0;
     }();
     return enabled;
 }
