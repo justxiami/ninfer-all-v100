@@ -1,4 +1,5 @@
 target_sources(ninfer_ops PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}/q4_prepack_sm70.cu"
   "${CMAKE_CURRENT_LIST_DIR}/q4_rowsplit_gemm_mma.cu"
   "${CMAKE_CURRENT_LIST_DIR}/q4_rowsplit_gemm_simt.cu"
   "${CMAKE_CURRENT_LIST_DIR}/q4_rowsplit_gemv.cu"

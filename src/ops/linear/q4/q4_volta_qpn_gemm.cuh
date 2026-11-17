@@ -70,7 +70,7 @@ struct Q4VoltaQpnSchedule {
 // `kBlk` is how many Q4 groups a lane reads before consuming any of them; kBlk * kCodeBytesPerGroup
 // bytes. It trades registers for read efficiency -- see the block below -- and the right value
 // depends on n, which is why it is the launcher's to pick.
-template <int kTiles, int kBlk, class OutputPolicy>
+template <int kTiles, int kBlk, class OutputPolicy, bool Prepacked = false>
 __global__ __launch_bounds__(Q4VoltaQpnSchedule::kThreads, 8) void q4_volta_qpn_gemm_kernel(
     const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
     const __nv_bfloat16* __restrict__ x, int n, int k, int t, int padded_groups, int panel_shift,
@@ -115,6 +115,20 @@ __global__ __launch_bounds__(Q4VoltaQpnSchedule::kThreads, 8) void q4_volta_qpn_
     const std::uint16_t* srow = reinterpret_cast<const std::uint16_t*>(
         scales + out_row * padded_groups * Q4RowSplitStorage::kScaleBytesPerGroup);
 
+    // A load-time prepacked plane (q4_prepack_sm70.cu) carries the same records in
+    // [tile32][group][lane] order, so a warp's 32 lanes read one contiguous 32-byte record each
+    // instead of 32 rows' records strided by the row pitch. Only the addresses below change: the
+    // group split, the decode, the mma chain and the epilogue are the row-split kernel's.
+    constexpr std::int64_t kTileBytes = 32 * 32; // 32 rows x 32 code bytes per group
+    const std::uint8_t* tile_codes =
+        Prepacked ? codes + static_cast<std::int64_t>(blockIdx.x) * padded_groups * kTileBytes
+                  : nullptr;
+    const std::uint16_t* tile_scales =
+        Prepacked ? reinterpret_cast<const std::uint16_t*>(
+                        scales + static_cast<std::int64_t>(blockIdx.x) * padded_groups * 32)
+                  : nullptr;
+    const int lane_in_tile = static_cast<int>(lane);
+
     float c[kTiles][8];
 #pragma unroll
     for (int tile = 0; tile < kTiles; ++tile) {
@@ -150,10 +164,14 @@ __global__ __launch_bounds__(Q4VoltaQpnSchedule::kThreads, 8) void q4_volta_qpn_
 #pragma unroll
         for (int e = 0; e < kBlk; ++e) {
             const int g           = min(gb + e, last);
-            const std::uint8_t* p = crow + static_cast<std::int64_t>(g) * group_bytes;
+            const std::uint8_t* p = Prepacked
+                                        ? tile_codes + static_cast<std::int64_t>(g) * kTileBytes +
+                                              static_cast<std::int64_t>(lane_in_tile) * 32
+                                        : crow + static_cast<std::int64_t>(g) * group_bytes;
             cw[2 * e]             = __ldg(reinterpret_cast<const uint4*>(p));
             cw[2 * e + 1]         = __ldg(reinterpret_cast<const uint4*>(p + 16));
-            scv[e]                = good ? srow[g] : static_cast<std::uint16_t>(0);
+            scv[e] = Prepacked ? tile_scales[static_cast<std::int64_t>(g) * 32 + lane_in_tile]
+                               : (good ? srow[g] : static_cast<std::uint16_t>(0));
         }
 
         for (int e = 0; e < blk; ++e) {

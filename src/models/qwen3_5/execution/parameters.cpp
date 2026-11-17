@@ -7,6 +7,7 @@
 #include "core/device_launch.h"
 #include "core/weight_view.h"
 #include "ops/linear/nvfp4/nvfp4_prepack_sm70.h"
+#include "ops/linear/q4/q4_prepack_sm70.h"
 #include "ops/linear/q8/q8_prepack_sm70.h"
 
 #include <array>
@@ -100,6 +101,18 @@ bool q8_prepack_enabled() {
     return enabled;
 }
 
+// NINFER_Q4_PREPACK does the same for the draft head's Q4 plane, on its own switch: it is the one
+// Q4 matrix whose bandwidth pays (89.1 MB per draft step), and the transform is the Q8 one at 32
+// bytes per group. Off by default.
+bool q4_prepack_enabled() {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("NINFER_Q4_PREPACK");
+        return raw != nullptr && raw[0] != '\0' && std::strcmp(raw, "0") != 0 &&
+               std::strcmp(raw, "off") != 0;
+    }();
+    return enabled;
+}
+
 // A load-time permute rewrites one weight's own rows, so a row range of a larger parent is no less
 // safe than a whole object as long as no other parameter reads those rows natively. `single_part`
 // is that case: the view is one contiguous part of its parent (this artifact stores whole
@@ -124,34 +137,70 @@ void prepack_qpn_weight(Weight& weight, const WeightView& view) {
         prepack_qpn_weight_object(weight);
         return;
     }
-    if (!q8_prepack_enabled()) { return; }
     if (!prepackable_region(view)) { return; }
-    if (!ops::detail::q8_prepack_qpn_supported(weight)) {
-        // One line per Q8 candidate the switch saw but could not take, so a runtime log answers
-        // "did it apply" without a profiler.
+    // One line per candidate a switch saw but could not take, so a runtime log answers "did it
+    // apply" without a profiler. Each format's switch is independent: a Q4 draft head must not be
+    // turned away by the Q8 gate.
+    const auto relabel = [&](const std::pair<const void*, const void*>& key, const char* label) {
+        std::lock_guard<std::mutex> lock(qpn_prepack_mutex);
+        if (qpn_prepacked.count(key) == 0) { return false; }
+        weight.layout = QuantLayout::VoltaQpnPrepacked;
+        std::fprintf(stderr, "[%sprepack] relabelled n=%d k=%d\n", label, weight.n, weight.k);
+        return true;
+    };
+    const auto remember = [&](const std::pair<const void*, const void*>& key) {
+        std::lock_guard<std::mutex> lock(qpn_prepack_mutex);
+        qpn_prepacked.insert(key);
+    };
+    const auto bind_and_sync = [&](const char* label, bool (*apply)(Weight&, cudaStream_t)) {
+        const int device = memory_device(weight.qdata);
+        if (device < 0) { return false; }
+        DeviceBinding binding(device);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        if (!apply(weight, nullptr)) {
+            std::fprintf(stderr, "[%sprepack] apply refused n=%d k=%d\n", label, weight.n,
+                         weight.k);
+            return false;
+        }
+        return true;
+    };
+
+    if (q8_prepack_enabled()) {
+        if (ops::detail::q8_prepack_qpn_supported(weight)) {
+            const std::pair<const void*, const void*> key{weight.qdata, weight.scales};
+            if (relabel(key, "q8")) { return; }
+            if (bind_and_sync("q8", [](Weight& w, cudaStream_t s) {
+                    ops::detail::q8_prepack_qpn_sm70(w, s);
+                    return true;
+                })) {
+                remember(key);
+                std::fprintf(stderr, "[q8prepack] applied n=%d k=%d\n", weight.n, weight.k);
+            }
+            return;
+        }
         if (weight.qtype == QType::Q8_G32_FP16 && weight.n >= 32768) {
             std::fprintf(stderr, "[q8prepack] skipped n=%d k=%d layout=%d\n", weight.n, weight.k,
                          static_cast<int>(weight.layout));
         }
-        return;
     }
-    const std::pair<const void*, const void*> key{weight.qdata, weight.scales};
-    {
-        std::lock_guard<std::mutex> lock(qpn_prepack_mutex);
-        if (qpn_prepacked.count(key) != 0) {
-            weight.layout = QuantLayout::VoltaQpnPrepacked;
-            std::fprintf(stderr, "[q8prepack] relabelled n=%d k=%d\n", weight.n, weight.k);
+    if (q4_prepack_enabled()) {
+        if (ops::detail::q4_prepack_qpn_supported(weight)) {
+            const std::pair<const void*, const void*> key{weight.qdata, weight.scales};
+            if (relabel(key, "q4")) { return; }
+            if (bind_and_sync("q4", [](Weight& w, cudaStream_t s) {
+                    ops::detail::q4_prepack_qpn_sm70(w, s);
+                    return true;
+                })) {
+                remember(key);
+                std::fprintf(stderr, "[q4prepack] applied n=%d k=%d\n", weight.n, weight.k);
+            }
             return;
         }
+        if (weight.qtype == QType::Q4_G64_FP16 && weight.n >= 16384) {
+            std::fprintf(stderr, "[q4prepack] skipped n=%d k=%d layout=%d\n", weight.n, weight.k,
+                         static_cast<int>(weight.layout));
+        }
     }
-    const int device = memory_device(weight.qdata);
-    if (device < 0) { return; }
-    DeviceBinding binding(device);
-    CUDA_CHECK(cudaDeviceSynchronize());
-    ops::detail::q8_prepack_qpn_sm70(weight, nullptr);
-    std::lock_guard<std::mutex> lock(qpn_prepack_mutex);
-    qpn_prepacked.insert(key);
-    std::fprintf(stderr, "[q8prepack] applied n=%d k=%d\n", weight.n, weight.k);
 }
 
 class Prepare {

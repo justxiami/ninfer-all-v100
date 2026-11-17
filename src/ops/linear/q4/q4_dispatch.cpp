@@ -1,5 +1,6 @@
 #include "ops/linear/q4/q4_dispatch.h"
 #include "ops/linear/common/route_table.h"
+#include "ops/linear/q4/q4_prepack_sm70.h"
 #include "ops/linear/q4/q4_shapes.h"
 #include <array>
 #include <stdexcept>
@@ -61,6 +62,28 @@ Q4Launch select_q4_fp32_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
 
 void q4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
                  cudaStream_t stream) {
+    // A load-time QPN prepack (ops/linear/q4/q4_prepack_sm70.h, NINFER_Q4_PREPACK) permutes the
+    // code and scale planes into the packed kernel's lane order and leaves `layout` at
+    // VoltaQpnPrepacked. No row-split reader understands those bytes -- which is also why such a
+    // weight is not `dequantizable` and never reaches the sm70 route -- so this one route serves it,
+    // tiling the token axis itself.
+    if (weight.layout == QuantLayout::VoltaQpnPrepacked) {
+        if (x.dtype != DType::BF16 || x.data == nullptr || !x.is_contiguous() || x.ne[2] != 1 ||
+            x.ne[3] != 1 || x.ne[1] < 1) {
+            throw std::invalid_argument(
+                "q4 linear: a QPN-prepacked weight needs a contiguous BF16 activation");
+        }
+        if (out.data == nullptr || out.ne[0] != weight.n || out.ne[2] != 1 || out.ne[3] != 1 ||
+            out.nb[1] != static_cast<std::int64_t>(weight.n) * dtype_size(out.dtype)) {
+            throw std::invalid_argument(
+                "q4 linear: a QPN-prepacked weight needs a plain contiguous [n, t] destination");
+        }
+        q4_qpn_prepacked_project(static_cast<const __nv_bfloat16*>(x.data), weight, out.data,
+                                 out.dtype == DType::FP32 ? Q4PrepackedOutput::Fp32
+                                                          : Q4PrepackedOutput::Bf16,
+                                 weight.n, x.ne[1], stream);
+        return;
+    }
     const Q4Launch launch = out.dtype == DType::FP32
                                 ? select_q4_fp32_launch(weight.n, weight.k, x.ne[1])
                                 : select_q4_launch(weight.n, weight.k, x.ne[1], policy);
