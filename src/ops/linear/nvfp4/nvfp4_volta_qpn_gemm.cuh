@@ -638,16 +638,44 @@ void launch_nvfp4_qpn_schedule(bool prepacked, dim3 grid, const std::uint8_t* co
     }
 }
 
+// NINFER_QPN_GROUPED_8W: the grouped shard launch runs the eight-warp schedule instead of sixteen.
+// Off by default, and it is a NUMERICS experiment, not a free win: SPLITK 16 -> 8 repartitions the
+// 80 scale chunks of a k=5120 shard (ten a warp instead of five), so the cross-warp FP32 K reduction
+// adds different partials in a different order.
+//
+// Why it is worth one measurement: with `__launch_bounds__(SPLITK*32, ...)` the sixteen-warp kernel
+// compiles to exactly 64 registers (65536/512/2) and so runs 2 CTAs/SM, while the eight-warp one
+// keeps 64 registers at 256 threads and runs 4 CTAs/SM -- the same 32 warps per SM, but twice the
+// independent memory streams per SM. The production fork's equal-shape launch is the eight-warp one
+// and measures ~1.9x our sixteen-warp grouped launch, after the *weight order* was ruled out (a
+// packed-order grouped launch measured no change). CTA/warp geometry is the one difference left.
+[[nodiscard]] inline bool qpn_grouped_8w_enabled() noexcept {
+    // Read once: a grouped launch happens twice a layer, and this answers on the host path.
+    static const bool enabled = [] {
+        const char* raw = std::getenv("NINFER_QPN_GROUPED_8W");
+        return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
+    }();
+    return enabled;
+}
+
 // NINFER_QPN_GROUPED: one grouped launch of the native main loop's narrow schedule. Every part is
 // the shape the table sends to <1, 16, 2>, so one instantiation covers them all and each part's
-// arithmetic is the single-shape arithmetic, bit for bit.
+// arithmetic is the single-shape arithmetic, bit for bit. NINFER_QPN_GROUPED_8W swaps that one
+// instantiation for its eight-warp sibling for the whole group (never a mix: one launch is one
+// schedule), and leaves every other launch alone.
 template <class Activation>
 void launch_nvfp4_qpn_grouped_schedule(const Nvfp4QpnGroupList& groups, dim3 grid,
                                        const Activation* x, int k, int t, cudaStream_t stream) {
     const Nvfp4QpnGroup& first = groups.part[0];
+    const Nvfp4ContiguousOutput output{static_cast<__nv_bfloat16*>(first.out), first.rows};
+    if (qpn_grouped_8w_enabled()) {
+        nvfp4_volta_qpn_gemm_kernel<1, 8, 2><<<grid, 8 * 32, 0, stream>>>(
+            first.codes, first.scales, x, first.n, k, t, first.inverse_weight_divisor, output,
+            groups);
+        return;
+    }
     nvfp4_volta_qpn_gemm_kernel<1, 16, 2><<<grid, 16 * 32, 0, stream>>>(
-        first.codes, first.scales, x, first.n, k, t, first.inverse_weight_divisor,
-        Nvfp4ContiguousOutput{static_cast<__nv_bfloat16*>(first.out), first.rows}, groups);
+        first.codes, first.scales, x, first.n, k, t, first.inverse_weight_divisor, output, groups);
 }
 
 // NINFER_QPN_PAIR_GROUPED: one grouped launch of the *prepacked* main loop, for a pair of parents
