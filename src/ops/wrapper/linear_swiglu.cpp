@@ -350,6 +350,16 @@ void linear_swiglu(const Tensor& x, const Weight& gate_weight, const Weight& up_
                                                     stream);
         return;
     }
+    // NINFER_QPN_GATEUP_PAIRED: a prepacked pair has its own paired arm (one wave, SwiGLU in the
+    // epilogue), and both entries above are closed to prepacked parents -- so without this the
+    // switch never reaches a launch. Asked before the FP32 planes are allocated: the paired arm
+    // writes the result directly, so neither plane exists on that path.
+    if (detail::nvfp4_linear_swiglu_pair_qpn_gateup_paired_supported(x, gate_weight, up_weight, out,
+                                                                    policy)) {
+        detail::nvfp4_linear_swiglu_pair_qpn_launch(x, gate_weight, up_weight, out, policy, ws,
+                                                    stream);
+        return;
+    }
     auto scope  = ws.scope();
     Tensor gate = ws.alloc(DType::FP32, {gate_weight.n, x.ne[1]});
     Tensor up   = ws.alloc(DType::FP32, {up_weight.n, x.ne[1]});

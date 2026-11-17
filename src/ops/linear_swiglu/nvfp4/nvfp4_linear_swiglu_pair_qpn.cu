@@ -349,6 +349,13 @@ bool pair_prepacked_paired_supported(const Tensor& x, const Weight& gate_weight,
     return nvfp4_volta_qpn_gateup_paired_applies(gate_weight, up_weight, t);
 }
 
+bool nvfp4_linear_swiglu_pair_qpn_gateup_paired_supported(const Tensor& x,
+                                                         const Weight& gate_weight,
+                                                         const Weight& up_weight,
+                                                         const Tensor& out, LinearPolicy policy) {
+    return pair_prepacked_paired_supported(x, gate_weight, up_weight, out, policy);
+}
+
 bool nvfp4_linear_swiglu_pair_qpn_supported(const Tensor& x, const Weight& gate_weight,
                                             const Weight& up_weight, const Tensor& out,
                                             LinearPolicy policy) {

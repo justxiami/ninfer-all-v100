@@ -55,6 +55,16 @@ inline constexpr std::int32_t kNvfp4LinearSwiGluPairMaxTokens = 8;
                                                           const Weight& up_weight, const Tensor& out,
                                                           LinearPolicy policy);
 
+// NINFER_QPN_GATEUP_PAIRED: the *prepacked* pair (both parents permuted at load) through one paired
+// launch -- one wave of n/32 CTAs instead of two, SwiGLU in the epilogue. Its own entry because the
+// split predicate below is only offered for un-prepacked parents, and the prepacked default takes
+// the grouped pair instead; the wrapper asks this first so the switch can reach the arm at all.
+[[nodiscard]] bool nvfp4_linear_swiglu_pair_qpn_gateup_paired_supported(const Tensor& x,
+                                                                      const Weight& gate_weight,
+                                                                      const Weight& up_weight,
+                                                                      const Tensor& out,
+                                                                      LinearPolicy policy);
+
 // out[i, t] = silu(gate[i] . x[t]) * (up[i] . x[t]) through the two launches described above.
 // `out` is BF16 [n, T] and `x` contiguous BF16 [k, T]; the FP32 gate plane comes from `workspace`.
 // Throws std::invalid_argument when nvfp4_linear_swiglu_pair_qpn_supported says false (a caller
