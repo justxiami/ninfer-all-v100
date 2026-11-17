@@ -353,8 +353,20 @@ void linear_swiglu(const Tensor& x, const Weight& gate_weight, const Weight& up_
     auto scope  = ws.scope();
     Tensor gate = ws.alloc(DType::FP32, {gate_weight.n, x.ne[1]});
     Tensor up   = ws.alloc(DType::FP32, {up_weight.n, x.ne[1]});
-    linear(x, gate_weight, gate, policy, ws, stream);
-    linear(x, up_weight, up, policy, ws, stream);
+    // NINFER_QPN_PAIR_GROUPED: two *prepacked* parents of one geometry take one grouped launch in
+    // place of these two, each still writing its own unrounded FP32 plane (see
+    // ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_pair_qpn.h). The silu_mul below is unchanged --
+    // the combine cannot move into that launch, whose two parents are different CTAs. Off by
+    // default; the predicate answers no for every other parent, and the two calls below then run
+    // exactly as before.
+    if (detail::nvfp4_linear_swiglu_pair_qpn_grouped_supported(x, gate_weight, up_weight, gate, up,
+                                                               policy)) {
+        detail::nvfp4_linear_swiglu_pair_qpn_grouped_launch(x, gate_weight, gate, up_weight, up,
+                                                            stream);
+    } else {
+        linear(x, gate_weight, gate, policy, ws, stream);
+        linear(x, up_weight, up, policy, ws, stream);
+    }
     silu_mul(gate, up, out, stream);
 }
 

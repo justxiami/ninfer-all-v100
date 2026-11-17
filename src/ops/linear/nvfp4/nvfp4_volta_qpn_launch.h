@@ -66,4 +66,23 @@ struct Nvfp4QpnPart {
                                                    std::int32_t k, std::int32_t t,
                                                    cudaStream_t stream);
 
+// NINFER_QPN_PAIR_GROUPED: the same one-launch treatment for a pair of *prepacked* parents of one
+// geometry -- the FFN gate and up planes, which the loader packs since 2026-11-17 and which the
+// single-shape table then sends to one instantiation each. Two launches become one over
+// n = first.n + second.n, each parent keeping its own weight base, its own row count and its own
+// FP32 destination, so every value is what the per-parent launch writes, bit for bit. The pair's
+// SwiGLU combine is not part of this: the callers keep their separate silu_mul launch, because the
+// two parents' tiles are different CTAs of this launch and one cannot read the other's output.
+//
+// Gate and up are two complete device objects on a tensor-parallel rank (parameters.cpp), which is
+// why the pair form is keyed on the parents rather than on one joined plane.
+[[nodiscard]] bool nvfp4_volta_qpn_fp32_pair_supported(const Weight& first, const Weight& second,
+                                                       std::int32_t k, std::int32_t t) noexcept;
+
+// Writes out[t][r] of each parent's FP32 plane. Off unless NINFER_QPN_PAIR_GROUPED is set.
+[[nodiscard]] bool nvfp4_volta_qpn_project_fp32_pair(const __nv_bfloat16* x, const Weight& first,
+                                                     float* first_out, const Weight& second,
+                                                     float* second_out, std::int32_t k,
+                                                     std::int32_t t, cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

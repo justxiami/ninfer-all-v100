@@ -83,4 +83,29 @@ void nvfp4_linear_swiglu_pair_qpn_fused_launch(const Tensor& x, const Weight& ga
                                                const Weight& up_weight, Tensor& out,
                                                LinearPolicy policy, cudaStream_t stream);
 
+// `NINFER_QPN_PAIR_GROUPED=1` (default 0) — the pair form for *prepacked* parents, through ONE
+// launch instead of two. Since 2026-11-17 the loader packs gate and up (parameters.cpp), and the
+// packed launcher table sends both to one instantiation, so a single launch over
+// n = 2 * parent rows covers them: each parent keeps its own FP32 plane, its own weight base and its
+// own rows, and each CTA is the single-shape CTA it would have been.
+//
+// This is not the fused entry above and not PairedProjection: no CTA carries two parents, so the
+// register budget and the 512-thread block stay the standalone kernel's (the reason the paired shape
+// is not used here). What it buys is one launch floor, not a faster kernel.
+//
+// The SwiGLU combine is deliberately NOT part of it: gate's tiles and up's tiles are different CTAs
+// of the same launch, and a CTA may not read a tile another CTA writes. The caller keeps its
+// separate silu_mul launch, exactly as the generic composition does -- so this entry writes the same
+// two FP32 planes the two linear() calls would have, and the result stays bit-identical.
+[[nodiscard]] bool nvfp4_linear_swiglu_pair_qpn_grouped_supported(const Tensor& x,
+                                                                  const Weight& gate_weight,
+                                                                  const Weight& up_weight,
+                                                                  const Tensor& gate_plane,
+                                                                  const Tensor& up_plane,
+                                                                  LinearPolicy policy);
+
+void nvfp4_linear_swiglu_pair_qpn_grouped_launch(const Tensor& x, const Weight& gate_weight,
+                                                 Tensor& gate_plane, const Weight& up_weight,
+                                                 Tensor& up_plane, cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

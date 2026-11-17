@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 // The fused gate/up pair this file adds to the two-parent linear_swiglu overload; see the header for
@@ -300,6 +301,23 @@ bool pair_fused_enabled() {
     return enabled;
 }
 
+// `NINFER_QPN_PAIR_GROUPED=1` (default 0): one grouped launch for a pair of *prepacked* parents.
+// Read once, like the other switches.
+bool pair_grouped_enabled() {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("NINFER_QPN_PAIR_GROUPED");
+        return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
+    }();
+    return enabled;
+}
+
+// NINFER_QPN_PUSH has the projection's own epilogue store a tensor-parallel exchange's words; that
+// is the per-parent launch's epilogue, so a run that turns it on keeps the two launches.
+bool qpn_push_knob_on() {
+    const char* raw = std::getenv("NINFER_QPN_PUSH");
+    return raw != nullptr && raw[0] != '\0' && std::strcmp(raw, "0") != 0;
+}
+
 
 } // namespace
 #endif // NINFER_TIER_VOLTA
@@ -469,6 +487,84 @@ void nvfp4_linear_swiglu_pair_qpn_fused_launch(const Tensor& x, const Weight& ga
     (void)policy;
     (void)stream;
     throw std::logic_error("nvfp4 linear_swiglu pair QPN (fused): this build carries no sm_70 code");
+#endif
+}
+
+// --- The packed pair, one launch ---------------------------------------------------------------
+//
+// NINFER_QPN_PAIR_GROUPED: gate and up are two complete prepacked device objects of one geometry
+// (parameters.cpp packs both since 2026-11-17, which is also why the two-launch pair entry above --
+// it reads the native order -- is skipped for them). The packed launcher table sends both parents to
+// the same instantiation, so the grouped launch in ops/linear/nvfp4 covers them: one grid of
+// n = 2 * parent rows, each CTA the single-shape CTA it would have been, each parent writing its own
+// FP32 plane through its own rows.
+//
+// The two planes are the ones the generic composition's two linear() calls fill, unrounded, so the
+// caller's silu_mul launch -- which runs right after, unchanged -- reads exactly what it read before.
+// The combine cannot move into this launch: gate's tile and up's tile are different CTAs, and a CTA
+// may not read a tile another CTA of the same launch writes.
+
+bool nvfp4_linear_swiglu_pair_qpn_grouped_supported(const Tensor& x, const Weight& gate_weight,
+                                                   const Weight& up_weight,
+                                                   const Tensor& gate_plane,
+                                                   const Tensor& up_plane, LinearPolicy policy) {
+#if defined(NINFER_TIER_VOLTA)
+    if (policy == LinearPolicy::AllowNvfp4Int8) { return false; }
+    if (!pair_grouped_enabled() || !pair_fusion_enabled() || !qpn_route_enabled()) { return false; }
+    if (qpn_push_knob_on()) { return false; }
+    if (x.dtype != DType::BF16 || !x.is_contiguous() || x.ne[2] != 1 || x.ne[3] != 1) {
+        return false;
+    }
+    if (!aligned16(x.data)) { return false; }
+    const std::int32_t k = gate_weight.k;
+    const std::int32_t t = x.ne[1];
+    if (x.ne[0] != k) { return false; }
+    // The two planes the generic composition would have filled: FP32, [n, t], contiguous.
+    if (gate_plane.dtype != DType::FP32 || up_plane.dtype != DType::FP32) { return false; }
+    if (!gate_plane.is_contiguous() || !up_plane.is_contiguous()) { return false; }
+    if (gate_plane.data == nullptr || up_plane.data == nullptr) { return false; }
+    if (gate_plane.ne[0] != gate_weight.n || gate_plane.ne[1] != t ||
+        up_plane.ne[0] != up_weight.n || up_plane.ne[1] != t) {
+        return false;
+    }
+    if (!single_source_divisor(gate_weight) || !single_source_divisor(up_weight)) { return false; }
+    // The grouped launch's own envelope: both packed, one geometry, and the launcher table entry the
+    // grouped instantiation mirrors.
+    return nvfp4_volta_qpn_fp32_pair_supported(gate_weight, up_weight, k, t);
+#else
+    (void)x;
+    (void)gate_weight;
+    (void)up_weight;
+    (void)gate_plane;
+    (void)up_plane;
+    (void)policy;
+    return false;
+#endif
+}
+
+void nvfp4_linear_swiglu_pair_qpn_grouped_launch(const Tensor& x, const Weight& gate_weight,
+                                                 Tensor& gate_plane, const Weight& up_weight,
+                                                 Tensor& up_plane, cudaStream_t stream) {
+#if defined(NINFER_TIER_VOLTA)
+    // The caller has already put the call through the predicate above; this entry only reports a
+    // route that changed its mind between the two (the switch is read once, so it cannot).
+    pair_trace("grouped", x, gate_weight);
+    if (!nvfp4_volta_qpn_project_fp32_pair(
+            static_cast<const __nv_bfloat16*>(x.data), gate_weight,
+            static_cast<float*>(gate_plane.data), up_weight,
+            static_cast<float*>(up_plane.data), gate_weight.k, x.ne[1], stream)) {
+        throw std::invalid_argument(
+            "nvfp4 linear_swiglu pair QPN (grouped): call does not take this route");
+    }
+    CUDA_CHECK(cudaGetLastError());
+#else
+    (void)x;
+    (void)gate_weight;
+    (void)gate_plane;
+    (void)up_weight;
+    (void)up_plane;
+    (void)stream;
+    throw std::logic_error("nvfp4 linear_swiglu pair QPN (grouped): this build carries no sm_70 code");
 #endif
 }
 

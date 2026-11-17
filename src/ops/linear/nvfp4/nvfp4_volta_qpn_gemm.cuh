@@ -143,7 +143,10 @@ __device__ __forceinline__ void nvfp4_stage_pairs(const half* seq, half2* out) {
 struct Nvfp4QpnGroup {
     const std::uint8_t* codes;
     const std::uint8_t* scales;
-    __nv_bfloat16* out;
+    // This part's first output row: a BF16 plane for the native grouped launch, an FP32 plane for
+    // the prepacked pair below. The kernel rebinds it into the policy it was launched with, so the
+    // type is the policy's, not the group list's (see nvfp4_qpn_group_rebind).
+    void* out;
     std::int32_t n;           // output rows of this part
     std::int32_t rows;        // its destination's leading dimension
     std::int32_t first_block; // the first CTA of this part
@@ -156,6 +159,20 @@ struct Nvfp4QpnGroupList {
     Nvfp4QpnGroup part[8];
     std::int32_t count;
 };
+
+// Rebind a whole-plane output policy to the part a grouped CTA belongs to. Only the policies whose
+// destination the group list can carry take one -- the BF16 plane the native shard launch writes
+// and the FP32 plane the prepacked pair writes; every other policy is the caller's own and is left
+// exactly as it was launched.
+template <class OutputPolicy>
+__device__ __forceinline__ void nvfp4_qpn_group_rebind(OutputPolicy& output, void* data,
+                                                       std::int32_t rows) {
+    if constexpr (std::is_same_v<OutputPolicy, Nvfp4ContiguousOutput> ||
+                  std::is_same_v<OutputPolicy, Nvfp4Fp32ContiguousOutput>) {
+        output.data = static_cast<std::remove_pointer_t<decltype(output.data)>>(data);
+        output.rows = rows;
+    }
+}
 
 // NINFER_QPN_SHORT_K: the eight-warp schedule for the k=1536 output projection. Off by default --
 // it divides that shape's 24 scale tiles evenly (three a warp, against one and nine) for +1.2% e2e,
@@ -189,10 +206,7 @@ __global__ __launch_bounds__(
         scales                  = groups.part[part].scales;
         n                       = groups.part[part].n;
         inverse_weight_divisor  = groups.part[part].inverse_weight_divisor;
-        if constexpr (std::is_same_v<OutputPolicy, Nvfp4ContiguousOutput>) {
-            output.data = groups.part[part].out;
-            output.rows = groups.part[part].rows;
-        }
+        nvfp4_qpn_group_rebind(output, groups.part[part].out, groups.part[part].rows);
     }
 
     __shared__ float cs[SPLITK][kTiles * S::kRowsPerTile * S::kColsPerCta];
@@ -367,10 +381,33 @@ __global__ __launch_bounds__(
 void nvfp4_volta_qpn_prepacked_kernel(const std::uint8_t* __restrict__ codes,
                                       const std::uint8_t* __restrict__ scales,
                                       const Activation* __restrict__ x, int n, int k, int t,
-                                      float inverse_weight_divisor, OutputPolicy output) {
+                                      float inverse_weight_divisor, OutputPolicy output,
+                                      // NINFER_QPN_PAIR_GROUPED: the parts of a grouped launch,
+                                      // empty for a single-shape one (the default every existing
+                                      // caller takes). Same map as the native kernel's: a CTA
+                                      // resolves its part from `first_block` and the body below is
+                                      // the single-shape body with that part's planes.
+                                      const Nvfp4QpnGroupList part_list = Nvfp4QpnGroupList{}) {
     using S = Nvfp4VoltaQpnSchedule;
     constexpr int kProjectionGroups = PairedProjection ? 2 : 1;
     __shared__ float cs[SPLITK * kProjectionGroups][kTiles * S::kRowsPerTile * S::kColsPerCta];
+
+    int part_block = static_cast<int>(blockIdx.x);
+    if constexpr (!PairedProjection) {
+        if (part_list.count != 0) {
+            int part = 0;
+            while (part + 1 < part_list.count &&
+                   part_block >= part_list.part[part + 1].first_block) {
+                ++part;
+            }
+            part_block -= part_list.part[part].first_block;
+            codes                  = part_list.part[part].codes;
+            scales                 = part_list.part[part].scales;
+            n                      = part_list.part[part].n;
+            inverse_weight_divisor = part_list.part[part].inverse_weight_divisor;
+            nvfp4_qpn_group_rebind(output, part_list.part[part].out, part_list.part[part].rows);
+        }
+    }
 
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -383,7 +420,7 @@ void nvfp4_volta_qpn_prepacked_kernel(const std::uint8_t* __restrict__ codes,
     const int g0       = k_warp * quotient;
     const int gend     = k_warp == SPLITK - 1 ? groups : g0 + quotient;
     const std::int64_t tile_base =
-        static_cast<std::int64_t>(blockIdx.x + static_cast<std::int64_t>(projection) * (n / 32)) *
+        static_cast<std::int64_t>(part_block + static_cast<std::int64_t>(projection) * (n / 32)) *
             groups * 32 + lane;
     const half2 rebias   = __float2half2_rn(16384.0f);
     const half2 divisor2 = __float2half2_rn(inverse_weight_divisor * 256.0f);
@@ -477,7 +514,7 @@ void nvfp4_volta_qpn_prepacked_kernel(const std::uint8_t* __restrict__ codes,
         // shared tile already holds the complete chronological convolution window. Consumers
         // (e.g. the GDN projection+conv+record route) take all tokens at once.
         for (int col = static_cast<int>(threadIdx.x); col < S::kColsPerCta; col += SPLITK * 32) {
-            const int output_row = static_cast<int>(blockIdx.x) * S::kColsPerCta + col;
+            const int output_row = part_block * S::kColsPerCta + col;
             float projected[kTiles * S::kRowsPerTile];
 #pragma unroll
             for (int token = 0; token < kTiles * S::kRowsPerTile; ++token) {
@@ -494,7 +531,7 @@ void nvfp4_volta_qpn_prepacked_kernel(const std::uint8_t* __restrict__ codes,
     for (int e = static_cast<int>(threadIdx.x); e < kOut; e += SPLITK * kProjectionGroups * 32) {
         const int row  = e / S::kColsPerCta;
         const int col  = e % S::kColsPerCta;
-        const int ocol = static_cast<int>(blockIdx.x) * S::kColsPerCta + col;
+        const int ocol = part_block * S::kColsPerCta + col;
         if (row < t && ocol < n) {
             float value = 0.0f;
 #pragma unroll
@@ -610,7 +647,56 @@ void launch_nvfp4_qpn_grouped_schedule(const Nvfp4QpnGroupList& groups, dim3 gri
     const Nvfp4QpnGroup& first = groups.part[0];
     nvfp4_volta_qpn_gemm_kernel<1, 16, 2><<<grid, 16 * 32, 0, stream>>>(
         first.codes, first.scales, x, first.n, k, t, first.inverse_weight_divisor,
-        Nvfp4ContiguousOutput{first.out, first.rows}, groups);
+        Nvfp4ContiguousOutput{static_cast<__nv_bfloat16*>(first.out), first.rows}, groups);
+}
+
+// NINFER_QPN_PAIR_GROUPED: one grouped launch of the *prepacked* main loop, for a pair of parents
+// that share their activation, their k and their launcher-table entry -- the FFN gate/up pair,
+// whose two parents are separate prepacked planes. The shard grouped launch above cannot cover
+// them: the packed order is a different main loop (no activation PRMTs, one scale byte per group),
+// so it gets its own entry rather than a template argument on the native one.
+//
+// Only the two table entries whose single-shape instantiation is unique are wired -- <1, 16, 1> with
+// the streaming hint and the 4x group unroll (the packed table's gate/up, o_proj and down rows) and
+// the narrow <1, 16, 2> -- so a grouped launch always runs exactly the instantiation each part's own
+// launch would have, and every part's arithmetic stays the single-shape arithmetic bit for bit.
+// `nvfp4_qpn_grouped_prepacked_shape` is the gate the caller's predicate must consult.
+[[nodiscard]] inline bool nvfp4_qpn_grouped_prepacked_shape(int n, int k) noexcept {
+    // The streaming split below is the read-once knob, so a run that turns it off keeps the
+    // per-parent launches instead of mixing two instantiations in one A/B.
+    if (!qpn_streaming_enabled()) { return false; }
+    // NINFER_QPN_SHORT_K moves the k=1536 shape to its own instantiation; the grouped launch does
+    // not mirror that table entry, so it declines rather than mix two reduction trees.
+    if (k == 1536 && qpn_short_k_enabled()) { return false; }
+    return (n == 4352 && k == 5120) || (n == 5120 && (k == 1536 || k == 4352)) ||
+           (k == 5120 && n <= 1536);
+}
+
+template <class Activation, class OutputPolicy>
+void launch_nvfp4_qpn_grouped_prepacked_schedule(const Nvfp4QpnGroupList& part_list,
+                                                 const Activation* x, int k, int t,
+                                                 OutputPolicy output, cudaStream_t stream) {
+    const Nvfp4QpnGroup& first = part_list.part[0];
+    unsigned blocks = 0;
+    for (int i = 0; i < part_list.count; ++i) {
+        blocks += static_cast<unsigned>((part_list.part[i].n + Nvfp4VoltaQpnSchedule::kColsPerCta -
+                                         1) /
+                                        Nvfp4VoltaQpnSchedule::kColsPerCta);
+    }
+    const dim3 grid(blocks);
+    const int n = first.n;
+    if ((n == 4352 && k == 5120) || (n == 5120 && (k == 1536 || k == 4352))) {
+        // The packed table's <1, 16, 1> entry: both of these shapes stream their weights and unroll
+        // the group loop 4x, which is the instantiation the per-parent launches take.
+        nvfp4_volta_qpn_prepacked_kernel<1, 16, 1, OutputPolicy, Activation, false, false, true, 4>
+            <<<grid, 16 * 32, 0, stream>>>(first.codes, first.scales, x, n, k, t,
+                                           first.inverse_weight_divisor, output, part_list);
+    } else {
+        // The narrow entry (k == 5120 && n <= 1536): no streaming hint, default unroll.
+        nvfp4_volta_qpn_prepacked_kernel<1, 16, 2, OutputPolicy, Activation>
+            <<<grid, 16 * 32, 0, stream>>>(first.codes, first.scales, x, n, k, t,
+                                           first.inverse_weight_divisor, output, part_list);
+    }
 }
 
 template <class Activation, class OutputPolicy>

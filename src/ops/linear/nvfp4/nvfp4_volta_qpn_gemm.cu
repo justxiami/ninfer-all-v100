@@ -130,6 +130,67 @@ bool nvfp4_volta_qpn_project_grouped(const __nv_bfloat16* x, const Nvfp4QpnPart*
     return true;
 }
 
+// NINFER_QPN_PAIR_GROUPED: on only when the knob names 1. The default is off -- this is the
+// same-binary A/B switch, and the caller's fallback is the two per-parent launches it runs today.
+bool nvfp4_volta_qpn_fp32_pair_enabled() {
+    const char* raw = std::getenv("NINFER_QPN_PAIR_GROUPED");
+    return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
+}
+
+bool nvfp4_volta_qpn_fp32_pair_supported(const Weight& first, const Weight& second,
+                                         std::int32_t k, std::int32_t t) noexcept {
+    if (!nvfp4_volta_qpn_fp32_pair_enabled()) { return false; }
+    if (first.qtype != QType::NVFP4 || second.qtype != QType::NVFP4) { return false; }
+    // Both parents must be the load-time packed order: this entry launches the packed main loop,
+    // and mixing it with a native parent would read the wrong bytes.
+    if (first.layout != QuantLayout::VoltaQpnPrepacked ||
+        second.layout != QuantLayout::VoltaQpnPrepacked) {
+        return false;
+    }
+    // One geometry: the parts share the activation, the k, the schedule and (below) the launch.
+    if (first.n != second.n || first.k != k || second.k != k || first.n <= 0) { return false; }
+    if (first.qdata == nullptr || first.scales == nullptr || second.qdata == nullptr ||
+        second.scales == nullptr) {
+        return false;
+    }
+    if (!(first.weight_scale_divisor > 0.0F) || !(second.weight_scale_divisor > 0.0F)) {
+        return false;
+    }
+    // One source per plane, the QPN route's own condition: a plane assembled from several divisors
+    // is not something a single `inverse_weight_divisor` can execute.
+    if (first.weight_divisors != nullptr && first.weight_divisor_rows != first.n) { return false; }
+    if (second.weight_divisors != nullptr && second.weight_divisor_rows != second.n) { return false; }
+    // The kTiles=1 bucket only: the grouped launcher below wires that bucket's entries.
+    if (t < 1 || t > kNvfp4VoltaQpnRowsPerTile) { return false; }
+    if (!nvfp4_volta_qpn_supported(first.n, k, t)) { return false; }
+    return nvfp4_qpn_grouped_prepacked_shape(first.n, k);
+}
+
+bool nvfp4_volta_qpn_project_fp32_pair(const __nv_bfloat16* x, const Weight& first,
+                                       float* first_out, const Weight& second, float* second_out,
+                                       std::int32_t k, std::int32_t t, cudaStream_t stream) {
+    if (first_out == nullptr || second_out == nullptr ||
+        !nvfp4_volta_qpn_fp32_pair_supported(first, second, k, t)) {
+        return false;
+    }
+    Nvfp4QpnGroupList groups{};
+    groups.count = 2;
+    for (int i = 0; i < 2; ++i) {
+        const Weight& w  = i == 0 ? first : second;
+        Nvfp4QpnGroup& g = groups.part[i];
+        g.codes          = static_cast<const std::uint8_t*>(w.qdata);
+        g.scales         = static_cast<const std::uint8_t*>(w.scales);
+        g.out            = i == 0 ? static_cast<void*>(first_out) : static_cast<void*>(second_out);
+        g.n              = w.n;
+        g.rows           = w.n;
+        g.first_block    = i == 0 ? 0 : (w.n + S::kColsPerCta - 1) / S::kColsPerCta;
+        g.inverse_weight_divisor = 1.0F / w.weight_scale_divisor;
+    }
+    launch_nvfp4_qpn_grouped_prepacked_schedule(
+        groups, x, k, t, Nvfp4Fp32ContiguousOutput{nullptr, 0}, stream);
+    return true;
+}
+
 void launch_nvfp4_volta_qpn(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
     const std::int32_t n                   = out.ne[0];
     const float inverse_weight_divisor = 1.0F / w.weight_scale_divisor;
@@ -155,6 +216,17 @@ bool nvfp4_volta_qpn_grouped_supported(std::int32_t, std::int32_t, const Nvfp4Qp
 
 bool nvfp4_volta_qpn_project_grouped(const __nv_bfloat16*, const Nvfp4QpnPart*, std::size_t,
                                      std::int32_t, std::int32_t, cudaStream_t) {
+    return false;
+}
+
+bool nvfp4_volta_qpn_fp32_pair_supported(const Weight&, const Weight&, std::int32_t,
+                                         std::int32_t) noexcept {
+    return false;
+}
+
+bool nvfp4_volta_qpn_project_fp32_pair(const __nv_bfloat16*, const Weight&, float*,
+                                       const Weight&, float*, std::int32_t, std::int32_t,
+                                       cudaStream_t) {
     return false;
 }
 
