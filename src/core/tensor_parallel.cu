@@ -1671,11 +1671,15 @@ TensorParallelExchange::TensorParallelExchange(const DeviceContext& context,
         // failure here -- NCCL not in this build, a warmup that does not check out, no memory for
         // the sum -- is reported and leaves the exchanges on their own protocol: the branch is an
         // experiment, never something the exchange depends on.
-        if (options.nccl_reduce || tp_nccl_enabled()) {
+        // NINFER_TP_NCCL_HEAD reuses the group for the divided head's gather, so the head knob
+        // builds it too -- with no sum buffer, which only the reduce path reads.
+        const bool nccl_reduce_path = options.nccl_reduce || tp_nccl_enabled();
+        if (nccl_reduce_path || tp_nccl_head_enabled()) {
             nccl_max_bytes_ = std::min(nccl_bytes_limit(), slot_bytes_);
             try {
                 nccl_ = std::make_unique<NcclGroup>(context.device_ids(), nccl_max_bytes_);
                 for (Rank& rank : ranks_) {
+                    if (!nccl_reduce_path) { continue; }
                     DeviceBinding bind(rank.device);
                     check(cudaMalloc(reinterpret_cast<void**>(&rank.nccl_sum), nccl_max_bytes_),
                           "cudaMalloc NCCL sum");
@@ -3019,6 +3023,20 @@ void TensorParallelExchange::gather(std::size_t rank, std::size_t slot, std::siz
                    : route.transport == TensorParallelTransport::PeerWrite
                        ? inbox_row(rank, r, slot)
                        : ranks_[r].host_slot[slot];
+    }
+}
+
+void TensorParallelExchange::nccl_gather(std::size_t rank, const void* send, void* recv,
+                                         std::size_t elements, std::size_t element_bytes,
+                                         cudaStream_t stream) {
+    if (!nccl_gather_ready() || rank >= ranks_.size()) {
+        throw std::logic_error("a NCCL head gather without the group");
+    }
+    std::string error;
+    DeviceBinding bind(ranks_[rank].device);
+    if (!tp_nccl_all_gather(nccl_->comm(rank), send, recv, static_cast<std::int64_t>(elements),
+                            element_bytes, stream, &error)) {
+        throw std::runtime_error("tensor-parallel head gather: " + error);
     }
 }
 

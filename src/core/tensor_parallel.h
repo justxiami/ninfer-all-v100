@@ -390,6 +390,15 @@ public:
     // the slot alternation as an exchange does: a rank's next exchange in the slot follows its own
     // reads of it.
     void publish_whole(std::size_t rank, std::size_t slot, std::size_t bytes, cudaStream_t stream);
+    // NINFER_TP_NCCL_HEAD: whether the NCCL group a divided head's gather runs on was built. False
+    // without NCCL, without the group, or where building it failed -- the head keeps its link.
+    [[nodiscard]] bool nccl_gather_ready() const noexcept { return nccl_ok_ && nccl_ != nullptr; }
+    // One collective of `ranks()` equal shares: every rank's `send` (elements of `element_bytes`),
+    // gathered in rank order into `recv` on every rank, on the stream of `rank`'s device, which the
+    // caller binds. The head gather calls it once per logits column, where rank-major order is the
+    // column's own layout; a failure throws, since a wrong gather is worse than the staged path.
+    void nccl_gather(std::size_t rank, const void* send, void* recv, std::size_t elements,
+                     std::size_t element_bytes, cudaStream_t stream);
     void gather(std::size_t rank, std::size_t slot, std::size_t bytes,
                 std::span<const float*> parts, cudaStream_t stream);
 

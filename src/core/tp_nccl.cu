@@ -227,6 +227,39 @@ bool tp_nccl_all_reduce(void* comm, const void* send, void* recv, std::int64_t v
     return true;
 }
 
+bool tp_nccl_all_gather(void* comm, const void* send, void* recv, std::int64_t elements,
+                        std::size_t element_bytes, cudaStream_t stream, std::string* error) {
+    if (comm == nullptr) {
+        if (error != nullptr) { *error = "the NCCL group has no communicator for this rank"; }
+        return false;
+    }
+    if (elements <= 0 || recv == nullptr) {
+        if (error != nullptr) { *error = "a NCCL all-gather needs values and a receive buffer"; }
+        return false;
+    }
+    // A head's logits are FP32 where the head writes them unrounded and BF16 otherwise; nothing
+    // else reaches this wrapper, and a wrong width would gather the wrong bytes.
+    ncclDataType_t type = ncclFloat;
+    if (element_bytes == sizeof(float)) {
+        type = ncclFloat;
+    } else if (element_bytes == sizeof(std::uint16_t)) {
+        type = ncclBfloat16;
+    } else {
+        if (error != nullptr) { *error = "a NCCL all-gather needs 2- or 4-byte values"; }
+        return false;
+    }
+    const ncclResult_t status =
+        ncclAllGather(send, recv, static_cast<std::size_t>(elements), type,
+                      static_cast<ncclComm_t>(comm), stream);
+    if (status != ncclSuccess) {
+        if (error != nullptr) {
+            *error = std::string("ncclAllGather: ") + ncclGetErrorString(status);
+        }
+        return false;
+    }
+    return true;
+}
+
 } // namespace ninfer
 
 #endif // NINFER_HAVE_NCCL

@@ -578,8 +578,11 @@ private:
     // projections write their FP32 partial instead of adding to the residual.
     std::size_t tensor_rank_  = 0;
     Tensor* residual_partial_ = nullptr;
-    // NINFER_TP_PEER_HEAD: every rank's rows of a divided head, [rank * slots + slot], in that
-    // rank's own device memory (see peer_head_shard), and the device each was allocated on.
+    // NINFER_TP_NCCL_HEAD: the first collective ran eagerly, so a capture never meets a size class
+    // NCCL has yet to set up on its host side.
+    bool nccl_head_used_ = false;
+    // NINFER_TP_PEER_HEAD: where every rank's rows of a divided head go, [rank * slots + slot],
+    // in rank 0's device memory (see peer_head_shard), and the device each was allocated on.
     std::vector<void*> peer_head_;
     std::vector<std::size_t> peer_head_bytes_;
     std::vector<int> peer_head_device_;

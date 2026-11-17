@@ -42,6 +42,14 @@ namespace ninfer {
     return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
 }
 
+// Whether NINFER_TP_NCCL_HEAD asks for the NCCL head gather: the divided vocabulary head's rows
+// are gathered with the group's collective instead of the head link's host staging. Unset, empty
+// or "0" means no, which is the default; every failure falls back to the staged path.
+[[nodiscard]] inline bool tp_nccl_head_enabled() noexcept {
+    const char* value = std::getenv("NINFER_TP_NCCL_HEAD");
+    return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+}
+
 // One sentence for the startup log: why the NCCL path cannot run, or "" where it can.
 [[nodiscard]] inline std::string tp_nccl_build_note() {
 #if NINFER_HAVE_NCCL
@@ -91,6 +99,16 @@ private:
 [[nodiscard]] bool tp_nccl_all_reduce(void* comm, const void* send, void* recv, std::int64_t values,
                                       cudaStream_t stream, std::string* error);
 
+// recv holds every rank's `send` in rank order: `elements` values of `element_bytes` each (2 or 4)
+// per rank, and `recv` must hold ranks * elements values on every rank, which is why the head
+// gather passes a scratch buffer on the ranks that do not read the result. Rank-major
+// concatenation of equal shares, so one column of a [rows, columns] share lands as one contiguous
+// run -- exactly the layout a head's logits column has. Returns false and fills `error` where the
+// launch failed; the caller falls back to its own exchange.
+[[nodiscard]] bool tp_nccl_all_gather(void* comm, const void* send, void* recv,
+                                      std::int64_t elements, std::size_t element_bytes,
+                                      cudaStream_t stream, std::string* error);
+
 #else // !NINFER_HAVE_NCCL
 
 // Inline stubs for a build without NCCL: no translation unit implements these, so nothing links
@@ -106,6 +124,12 @@ public:
 };
 
 [[nodiscard]] inline bool tp_nccl_all_reduce(void*, const void*, void*, std::int64_t,
+                                             cudaStream_t, std::string* error) {
+    if (error != nullptr) { *error = "NCCL is not linked into this build"; }
+    return false;
+}
+
+[[nodiscard]] inline bool tp_nccl_all_gather(void*, const void*, void*, std::int64_t, std::size_t,
                                              cudaStream_t, std::string* error) {
     if (error != nullptr) { *error = "NCCL is not linked into this build"; }
     return false;

@@ -1556,6 +1556,84 @@ void TextContext::project_head(const Tensor& hidden, const LinearParameters& who
     const std::uint32_t head_slot = tp.next_head_slot;
     tp.next_head_slot = (head_slot + 1U) % static_cast<std::uint32_t>(head_slots);
     const cudaStream_t entry = ctx_.stream;
+    // NINFER_TP_NCCL_HEAD: the head's rows cross on the exchange's NCCL group, one all-gather per
+    // logits column. Equal shares gathered rank-major are exactly a column of `logits` (rank 0's
+    // rows first, then every peer's), so the gather lands where `place` would put it -- no host
+    // staging, no placement copy, and the collective keeps its rendezvous inside its own kernel.
+    // Anything the branch cannot promise (no group, unequal shares, an unusual width) keeps the
+    // staged path below.
+    bool nccl_head = [&] {
+        if (!tp_nccl_head_enabled() || tp.exchange == nullptr ||
+            !tp.exchange->nccl_gather_ready()) {
+            return false;
+        }
+        if (value != sizeof(float) && value != sizeof(std::uint16_t)) { return false; }
+        const std::int32_t rows = rows_of(0);
+        if (rows <= 0) { return false; }
+        for (std::size_t rank = 1; rank < ranks; ++rank) {
+            if (rows_of(rank) != rows) { return false; }
+        }
+        return true;
+    }();
+    if (nccl_head && !nccl_head_used_) {
+        // A communicator's first collective must not run inside a capture: a size class it has not
+        // met yet goes through NCCL's own host-side setup. The warm-up runs every shape once
+        // eagerly before it captures, so the flag is set long before the first graph launch.
+        cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(entry, &capturing));
+        if (capturing != cudaStreamCaptureStatusNone) { nccl_head = false; }
+    }
+    if (nccl_head) {
+        nccl_head_used_ = true;
+        std::vector<Tensor> parts(ranks);
+        std::vector<Tensor> scratch(ranks);
+        for (std::size_t rank = 1; rank < ranks; ++rank) {
+            ScopedDeviceRank device_guard(ctx_, rank);
+            ScopedArenaRank arena_guard(work_, rank);
+            auto scope     = work_.scope();
+            Tensor replica = work_.alloc(DType::BF16, {hidden.ne[0], columns});
+            runtime.forward[rank - 1].recv(replica.data, replica.bytes(), slot, ctx_.stream);
+            parts[rank]   = work_.alloc(logits.dtype, {rows_of(rank), columns});
+            scratch[rank] = work_.alloc(logits.dtype, {logits.ne[0]});
+            project(replica, shares->shares[rank], parts[rank], work_, ctx_.stream);
+        }
+        auto scope = work_.scope();
+        Tensor own = work_.alloc(logits.dtype, {rows_of(0), columns});
+        project(hidden, shares->shares[0], own, work_, entry);
+        const auto row_bytes   = static_cast<std::size_t>(rows_of(0)) * value;
+        const auto rows_total  = static_cast<std::size_t>(logits.ne[0]);
+        for (std::int32_t column = 0; column < columns; ++column) {
+            const auto offset = static_cast<std::size_t>(column) * row_bytes;
+            for (std::size_t rank = 1; rank < ranks; ++rank) {
+                ScopedDeviceRank device_guard(ctx_, rank);
+                ScopedArenaRank arena_guard(work_, rank);
+                tp.exchange->nccl_gather(
+                    rank, static_cast<const std::byte*>(parts[rank].data) + offset,
+                    scratch[rank].data, rows_total, value, ctx_.stream);
+            }
+            tp.exchange->nccl_gather(
+                0, static_cast<const std::byte*>(own.data) + offset,
+                static_cast<std::byte*>(logits.data) + static_cast<std::size_t>(column) *
+                                                           static_cast<std::size_t>(logits.nb[1]),
+                rows_total, value, entry);
+        }
+        // The pass still ends joined: each rank's stream is handed back to rank 0 once its last
+        // gather is on it.
+        for (std::size_t rank = 1; rank < ranks; ++rank) {
+            ScopedDeviceRank device_guard(ctx_, rank);
+            tp.joined[rank - 1].record(ctx_.stream);
+        }
+        for (std::size_t rank = 1; rank < ranks; ++rank) { tp.joined[rank - 1].wait(entry); }
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            std::fprintf(stderr,
+                         "ninfer: divided head gathered over NCCL (NINFER_TP_NCCL_HEAD): %zu ranks, "
+                         "%d columns of %d rows per share (%zu B a column)\n",
+                         ranks, columns, rows_of(0), rows_total * value);
+        }
+        return;
+    }
     const auto peer_head_slot_of = [&](std::size_t rank) -> void* {
         const std::size_t index = rank * head_slots + head_slot;
         return index < peer_head_.size() ? peer_head_[index] : nullptr;
