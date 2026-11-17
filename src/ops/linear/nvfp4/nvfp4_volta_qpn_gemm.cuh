@@ -157,6 +157,14 @@ struct Nvfp4QpnGroupList {
     std::int32_t count;
 };
 
+// NINFER_QPN_SHORT_K: the eight-warp schedule for the k=1536 output projection. Off by default --
+// it divides that shape's 24 scale tiles evenly (three a warp, against one and nine) for +1.2% e2e,
+// but a different K split sums in a different order, so it is a numerics A/B, not a free win.
+[[nodiscard]] inline bool qpn_short_k_enabled() noexcept {
+    const char* raw = std::getenv("NINFER_QPN_SHORT_K");
+    return raw != nullptr && raw[0] != '\0' && std::strcmp(raw, "0") != 0;
+}
+
 template <int kTiles, int SPLITK, int NACC, class OutputPolicy, class Activation>
 __global__ __launch_bounds__(
     SPLITK * 32, (kTiles == 1 ? 32 : kTiles == 2 ? 16 : 4) / SPLITK < 1
@@ -640,14 +648,17 @@ void launch_nvfp4_volta_qpn_with_activation(const Tensor& x, const Weight& w,
             if (k == 5120 && n <= 1536) {
                 launch_nvfp4_qpn_schedule<1, 16, 2>(prepacked, grid, codes, scales, xd, n, k, t,
                                                     inverse_weight_divisor, output, stream);
-            } else if (n == 5120 && k == 1536) {
+            } else if (n == 5120 && k == 1536 && qpn_short_k_enabled()) {
                 // [2026-11-17] k=1536 has scale_tiles 24: SPLITK 16 gives stq=1, so fifteen warps
                 // take one chunk and the last takes nine (measured 12.3 us against a 4.9 us DRAM
-                // floor, 40%). Eight warps divide it exactly (stq=3, last also three), which makes
-                // the CTA's critical path three chunks instead of nine.
+                // floor, 40%). Eight warps divide it exactly (stq=3, last also three), so the CTA's
+                // critical path is three chunks instead of nine: +1.2% e2e. Off by default because
+                // eight warps is a different FP32 K-reduction tree -- the values shift by ~1e-7
+                // relative and a greedy step that was a near tie can pick the other token (four
+                // 160-token prompts: two diverge), so it is a numerics A/B and not a free win.
                 launch_nvfp4_qpn_schedule<1, 8, 1>(prepacked, grid, codes, scales, xd, n, k, t,
                                                    inverse_weight_divisor, output, stream);
-            } else if ((n == 4352 && k == 5120) || (n == 5120 && k == 4352)) {
+            } else if ((n == 4352 && k == 5120) || (n == 5120 && (k == 1536 || k == 4352))) {
                 launch_nvfp4_qpn_schedule<1, 16, 1>(prepacked, grid, codes, scales, xd, n, k, t,
                                                     inverse_weight_divisor, output, stream);
             } else {
