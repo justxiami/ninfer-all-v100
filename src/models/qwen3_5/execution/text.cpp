@@ -68,6 +68,7 @@
 #include <thread>
 #include <type_traits>
 #include <utility>
+#include <cstring>
 #include <vector>
 
 #include "core/cpu_spin_pool.h"  // spin_hint()
@@ -1898,6 +1899,137 @@ void TextContext::mtp_forward_batch(const Tensor& ids, const Tensor& hidden,
     }
 }
 
+namespace {
+
+// NINFER_MTP_DRAFT_GRAPH: read once, like the engine's other switches.
+bool mtp_draft_graph_enabled() {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("NINFER_MTP_DRAFT_GRAPH");
+        return raw != nullptr && raw[0] != '\0' && std::strcmp(raw, "0") != 0 &&
+               std::strcmp(raw, "off") != 0;
+    }();
+    return enabled;
+}
+
+const char* node_type_name(cudaGraphNodeType type) {
+    switch (type) {
+    case cudaGraphNodeTypeKernel: return "kernel";
+    case cudaGraphNodeTypeMemcpy: return "memcpy";
+    case cudaGraphNodeTypeMemset: return "memset";
+    case cudaGraphNodeTypeHost: return "host";
+    case cudaGraphNodeTypeGraph: return "graph";
+    case cudaGraphNodeTypeEmpty: return "empty";
+    case cudaGraphNodeTypeWaitEvent: return "wait_event";
+    case cudaGraphNodeTypeEventRecord: return "event_record";
+    default: return "?";
+    }
+}
+
+} // namespace
+
+// NINFER_MTP_DRAFT_GRAPH probe: capture one draft step across every rank's stream, log what the
+// graph holds, then discard it and let the caller run the step eagerly.
+//
+// Why all ranks at once: the step's work is issued on rank 0..N-1 from this one driver thread (the
+// divided layer's per-rank loops) and its push exchange polls across the ranks, so a capture on one
+// stream would leave the other ranks' live kernels waiting on a push that is only *recorded*.
+// Capture of a stream that carries a cross-stream wait on an event recorded outside the capture
+// fails the capture with an error rather than hanging, which this reports.
+void TextContext::mtp_draft_graph_probe(const std::function<void()>& body) {
+    const std::size_t ranks = ctx_.device_ids().size();
+    std::vector<cudaGraph_t> graphs(ranks, nullptr);
+    // Streams already inside a capture, in rank order: a capture left open fails every later launch
+    // on that stream, so both early-return paths end exactly these.
+    std::size_t begun = 0;
+    const auto end_captures = [&](std::size_t from) {
+        for (std::size_t rank = from; rank < ranks; ++rank) {
+            (void)cudaSetDevice(ctx_.device_ids()[rank]);
+            cudaGraph_t discard = nullptr;
+            (void)cudaStreamEndCapture(ctx_.stream_for_rank(rank), &discard);
+            if (discard != nullptr) { (void)cudaGraphDestroy(discard); }
+        }
+        (void)cudaGetLastError();  // a stream that was not capturing answers an error, not a fault
+        begun = 0;
+    };
+    for (std::size_t rank = 0; rank < ranks; ++rank) {
+        if (cudaSetDevice(ctx_.device_ids()[rank]) != cudaSuccess) {
+            std::fprintf(stderr, "[mtp-draft-graph] set device %zu failed; keeping eager\n", rank);
+            end_captures(0);
+            return;
+        }
+        const cudaError_t err =
+            cudaStreamBeginCapture(ctx_.stream_for_rank(rank), cudaStreamCaptureModeThreadLocal);
+        if (err != cudaSuccess) {
+            std::fprintf(stderr, "[mtp-draft-graph] begin capture (rank %zu) failed: %s\n", rank,
+                         cudaGetErrorString(err));
+            (void)cudaGetLastError();
+            end_captures(0);
+            return;
+        }
+        ++begun;
+    }
+    try {
+        body();
+    } catch (...) {
+        end_captures(0);
+        throw;
+    }
+    // One stream at a time: end its capture, inventory its nodes, destroy it. A stream whose
+    // capture fails still has to be ended, which is why the error path ends the rest.
+    std::size_t total = 0;
+    for (std::size_t rank = 0; rank < ranks; ++rank) {
+        (void)cudaSetDevice(ctx_.device_ids()[rank]);
+        cudaGraph_t graph = nullptr;
+        const cudaError_t err = cudaStreamEndCapture(ctx_.stream_for_rank(rank), &graph);
+        if (err != cudaSuccess) {
+            std::fprintf(stderr,
+                         "[mtp-draft-graph] end capture (rank %zu) failed: %s -- the step has a "
+                         "cross-stream dependency outside the capture\n",
+                         rank, cudaGetErrorString(err));
+            (void)cudaGetLastError();
+            end_captures(rank + 1);
+            for (std::size_t done = 0; done < rank; ++done) {
+                if (graphs[done] != nullptr) { (void)cudaGraphDestroy(graphs[done]); }
+            }
+            return;
+        }
+        graphs[rank] = graph;
+        std::size_t count = 0;
+        if (graph != nullptr) { (void)cudaGraphGetNodes(graph, nullptr, &count); }
+        std::vector<cudaGraphNode_t> nodes(count);
+        if (count != 0) { (void)cudaGraphGetNodes(graph, nodes.data(), &count); }
+        std::size_t kernels = 0;
+        std::size_t memcpys = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            cudaGraphNodeType type = cudaGraphNodeTypeEmpty;
+            (void)cudaGraphNodeGetType(nodes[i], &type);
+            if (type == cudaGraphNodeTypeKernel) {
+                cudaKernelNodeParams params{};
+                if (cudaGraphKernelNodeGetParams(nodes[i], &params) == cudaSuccess) {
+                    ++kernels;
+                    std::fprintf(stderr,
+                                 "[mtp-draft-graph] rank %zu node %zu kernel func=%p grid=(%u,%u,%u) "
+                                 "block=(%u,%u,%u) shared=%zu\n",
+                                 rank, i, reinterpret_cast<void*>(params.func), params.gridDim.x,
+                                 params.gridDim.y, params.gridDim.z, params.blockDim.x,
+                                 params.blockDim.y, params.blockDim.z, params.sharedMemBytes);
+                }
+            } else if (type == cudaGraphNodeTypeMemcpy) {
+                ++memcpys;
+            }
+        }
+        std::fprintf(stderr, "[mtp-draft-graph] rank %zu graph nodes=%zu kernels=%zu memcpys=%zu\n",
+                     rank, count, kernels, memcpys);
+        total += kernels;
+        (void)cudaGraphDestroy(graphs[rank]);
+        graphs[rank] = nullptr;
+    }
+    std::fprintf(stderr,
+                 "[mtp-draft-graph] probe done: %zu ranks, %zu kernel nodes total; the step stays "
+                 "eager until a replay path exists\n",
+                 ranks, total);
+}
+
 void TextContext::mtp_forward_ar_step(const Tensor& token, const Tensor& previous_hidden,
                                       const Tensor& position,
                                       ops::CausalAttentionExecutionEnvelope envelope,
@@ -1912,13 +2044,27 @@ void TextContext::mtp_forward_ar_step(const Tensor& token, const Tensor& previou
     require_logits_window(logits, dimension(config_.vocab_size), 1, "MTP AR logits");
     require_tensor_shape(draft_token, DType::I32, {1}, "MTP AR draft token");
 
-    auto position_scope  = work_.scope();
-    Tensor rope_position = work_.alloc(DType::I32, {1});
-    ops::offset_i32_positions(position, io_.rope_delta, rope_position, ctx_.stream);
-    mtp_forward_core(token, previous_hidden, position, rope_position, envelope, mtp_hidden,
-                     nullptr);
-    auto logits_scope = work_.scope();
-    proposal_argmax(mtp_hidden, logits, draft_token);
+    const auto body        = [&] {
+        auto position_scope  = work_.scope();
+        Tensor rope_position = work_.alloc(DType::I32, {1});
+        ops::offset_i32_positions(position, io_.rope_delta, rope_position, ctx_.stream);
+        mtp_forward_core(token, previous_hidden, position, rope_position, envelope, mtp_hidden,
+                         nullptr);
+        auto logits_scope = work_.scope();
+        proposal_argmax(mtp_hidden, logits, draft_token);
+    };
+    // NINFER_MTP_DRAFT_GRAPH: one probe capture, after the eager warm-up that sizes the arena and
+    // publishes the stem's weight. The capture records the step; the body then runs eagerly so this
+    // call still produces its result.
+    if (mtp_draft_graph_enabled() && !mtp_draft_graph_probed_) {
+        if (mtp_draft_graph_warmup_ > 0) {
+            --mtp_draft_graph_warmup_;
+        } else {
+            mtp_draft_graph_probed_ = true;
+            mtp_draft_graph_probe(body);
+        }
+    }
+    body();
 }
 
 void TextContext::ordinary_decode_batch(const Tensor& ids, const Tensor& cache_positions,

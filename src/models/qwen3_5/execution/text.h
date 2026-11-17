@@ -321,6 +321,9 @@ public:
     void mtp_forward_ar_step(const Tensor& token, const Tensor& previous_hidden,
                              const Tensor& position, ops::CausalAttentionExecutionEnvelope envelope,
                              Tensor& mtp_hidden, Tensor& logits, Tensor& draft_token);
+    // NINFER_MTP_DRAFT_GRAPH probe: capture one draft step on every rank's stream, log the graph's
+    // nodes (the attention node is the one a replay would rewrite the envelope of), then discard it.
+    void mtp_draft_graph_probe(const std::function<void()>& body);
 private:
     [[nodiscard]] bool mtp_enabled() const noexcept {
         return mtp_kv_.valid() || batch_mtp_kv_ != nullptr;
@@ -429,6 +432,13 @@ private:
     // NINFER_MTP_FC_PARALLEL: the stem projected on every rank, so the divided layer must not ship
     // its output between them (execution/mtp_parallel_fc.h). Set by the stem, cleared by the layer.
     bool mtp_stem_local_ = false;
+    // NINFER_MTP_DRAFT_GRAPH: the draft step is a fixed device-side sequence, so it can become one
+    // graph replay per step (docs/ninfer_all_phase_b_2026-11-17/r3_round4.md §9). The step's work is
+    // issued on every rank's stream from this one driver thread and its exchange polls across them,
+    // so a capture must span all of them at once. This counter holds the eager warm-up calls that
+    // precede the one probe capture; the probe logs the graph's nodes and discards it.
+    int mtp_draft_graph_warmup_ = 4;
+    bool mtp_draft_graph_probed_ = false;
     void mtp_forward_tail(Tensor& x, const Tensor& ah, const Tensor& positions,
                           const Tensor& rope_positions,
                           ops::CausalAttentionExecutionEnvelope envelope, Tensor& mtp_hidden);
