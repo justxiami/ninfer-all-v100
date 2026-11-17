@@ -5,6 +5,7 @@
 // through the SIMT `sm70::small_project_kernel<Nvfp4Decoder,...>` instead, which measures ~4.6x the
 // DRAM floor on a 27B NVFP4 model (see docs/ninfer_all_decode_attribution_2026-11-16.md).
 
+#include "core/arena.h"
 #include "core/tensor.h"
 #include "core/tensor_parallel.h"
 #include "core/weight.h"
@@ -61,10 +62,23 @@ struct Nvfp4QpnPart {
 
 // Launches the group, or returns false where `nvfp4_volta_qpn_grouped_supported` says no -- the
 // caller then runs the parts one at a time, exactly as before.
+//
+// NINFER_QPN_GROUPED_PRECAST (default off): where `workspace` is given, the call first converts the
+// activation to one FP16 image and runs the group's FP16 arm, instead of every CTA converting the
+// same values again inside the main loop. The conversion is the one the kernel performs itself
+// (`__float2half_rn(__bfloat162float(v))`, which IS what the bf16 arm calls), so the image carries
+// the same bytes and the outputs do not move -- see nvfp4_volta_qpn_precast.h. A null workspace, a
+// width outside the port's gate or the switch off all keep the bf16 arm.
 [[nodiscard]] bool nvfp4_volta_qpn_project_grouped(const __nv_bfloat16* x,
                                                    const Nvfp4QpnPart* parts, std::size_t count,
                                                    std::int32_t k, std::int32_t t,
-                                                   cudaStream_t stream);
+                                                   cudaStream_t stream,
+                                                   WorkspaceArena* workspace = nullptr);
+
+// Bytes of that FP16 image, for a call whose token count is at most `max_tokens`; 0 when the switch
+// is off or the geometry never takes the path, so a capacity query can fold it straight in.
+[[nodiscard]] std::size_t nvfp4_volta_qpn_grouped_precast_bytes(std::int32_t k,
+                                                               std::int32_t max_tokens) noexcept;
 
 // NINFER_QPN_PAIR_GROUPED: the same one-launch treatment for a pair of *prepacked* parents of one
 // geometry -- the FFN gate and up planes, which the loader packs since 2026-11-17 and which the

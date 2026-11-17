@@ -80,10 +80,12 @@ void project_parts(const Tensor& x, const PartProjectionWeights& weights,
                 static_cast<__nv_bfloat16*>(out.data) + static_cast<std::size_t>(part.row);
             group[i].rows = out.ne[0];
         }
-        if (groupable &&
-            nvfp4_volta_qpn_project_grouped(static_cast<const __nv_bfloat16*>(x.data),
-                                            group.data(), weights.parts.size(), x.ne[0], columns,
-                                            stream)) {
+        // The arena is handed over so the group may convert this one activation to FP16 once
+        // (NINFER_QPN_GROUPED_PRECAST) instead of every CTA converting it again in the main loop;
+        // with the switch off, or a width outside the port's gate, it is the bf16 launch as before.
+        if (groupable && nvfp4_volta_qpn_project_grouped(static_cast<const __nv_bfloat16*>(x.data),
+                                                         group.data(), weights.parts.size(),
+                                                         x.ne[0], columns, stream, &workspace)) {
             return;
         }
     }
@@ -125,6 +127,11 @@ std::size_t project_parts_workspace_bytes(const PartProjectionWeights& weights,
             max_tokens));
         widest = std::max(widest, layout.peak_bytes(1));
     }
+    // NINFER_QPN_GROUPED_PRECAST: the grouped launch's FP16 activation image also comes from this
+    // arena. Zero unless the switch is on and the geometry can take it, and the grouped path holds
+    // that image instead of a part's block, so the maximum of the two is the peak either path needs.
+    widest = std::max(widest, nvfp4_volta_qpn_grouped_precast_bytes(
+                                  weights.parts.front().weight.k, max_tokens));
     return widest;
 }
 

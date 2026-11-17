@@ -106,9 +106,41 @@ bool nvfp4_volta_qpn_grouped_supported(std::int32_t k, std::int32_t t, const Nvf
     return true;
 }
 
+// NINFER_QPN_GROUPED_PRECAST: on only when the knob names 1. Off by default -- the fallback is the
+// bf16 arm, i.e. exactly the launch this engine ran before the switch existed.
+bool nvfp4_volta_qpn_grouped_precast_enabled() {
+    // Read once: the grouped launch asks on the host path, twice a layer in eager mode.
+    static const bool enabled = [] {
+        const char* raw = std::getenv("NINFER_QPN_GROUPED_PRECAST");
+        return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
+    }();
+    return enabled;
+}
+
+// The port's own precast gate (nvfp4_volta_qpn_precast.h): the decode verify widths it was measured
+// at, extended to the batched-decode widths by NINFER_TP4_QPN_PRECAST_WIDE, on a k this group can
+// take, with a workspace to hold the [k, t] image.
+bool nvfp4_volta_qpn_grouped_precast_applies(std::int32_t k, std::int32_t t,
+                                             const WorkspaceArena* workspace) {
+    if (workspace == nullptr || !nvfp4_volta_qpn_grouped_precast_enabled()) { return false; }
+    if (k != kNvfp4QpnGroupedWidth) { return false; }
+    return t >= 4 && t <= nvfp4_volta_qpn_precast_last_tokens();
+}
+
+std::size_t nvfp4_volta_qpn_grouped_precast_bytes(std::int32_t k,
+                                                  std::int32_t max_tokens) noexcept {
+    if (!nvfp4_volta_qpn_grouped_precast_enabled() || k != kNvfp4QpnGroupedWidth) { return 0; }
+    // The widest image any call in [.., max_tokens] can take: the gate starts at 4 and the port
+    // never images more than 8 columns, so anything above that is the same footprint as 8.
+    const std::int32_t t = max_tokens < 8 ? max_tokens : 8;
+    if (t < 4) { return 0; }
+    const std::size_t bytes = static_cast<std::size_t>(k) * static_cast<std::size_t>(t) * 2U;
+    return (bytes + 255U) & ~static_cast<std::size_t>(255U);
+}
+
 bool nvfp4_volta_qpn_project_grouped(const __nv_bfloat16* x, const Nvfp4QpnPart* parts,
                                      std::size_t count, std::int32_t k, std::int32_t t,
-                                     cudaStream_t stream) {
+                                     cudaStream_t stream, WorkspaceArena* workspace) {
     if (!nvfp4_volta_qpn_grouped_supported(k, t, parts, count)) { return false; }
     Nvfp4QpnGroupList groups{};
     groups.count     = static_cast<std::int32_t>(count);
@@ -125,8 +157,22 @@ bool nvfp4_volta_qpn_project_grouped(const __nv_bfloat16* x, const Nvfp4QpnPart*
         g.inverse_weight_divisor = 1.0F / w.weight_scale_divisor;
         first_block += (w.n + S::kColsPerCta - 1) / S::kColsPerCta;
     }
-    launch_nvfp4_qpn_grouped_schedule(groups, dim3(static_cast<unsigned>(first_block)), x, k, t,
-                                      stream);
+    const dim3 grid(static_cast<unsigned>(first_block));
+    if (nvfp4_volta_qpn_grouped_precast_applies(k, t, workspace)) {
+        // One conversion for the whole group instead of one per CTA per value: the same
+        // `__float2half_rn(__bfloat162float(v))` the bf16 arm performs in-register, so the image
+        // holds the bytes the kernel would have computed and the launch below is the fp16 arm.
+        auto scope = workspace->scope();
+        Tensor image = workspace->alloc(DType::FP16, {k, t});
+        const int elements = k * t;
+        nvfp4_volta_qpn_cast_activation_kernel<><<<(elements + 255) / 256, 256, 0, stream>>>(
+            x, static_cast<half*>(image.data), elements);
+        CUDA_CHECK(cudaGetLastError());
+        launch_nvfp4_qpn_grouped_schedule(groups, grid, static_cast<const half*>(image.data), k, t,
+                                          stream);
+        return true;
+    }
+    launch_nvfp4_qpn_grouped_schedule(groups, grid, x, k, t, stream);
     return true;
 }
 
@@ -215,9 +261,11 @@ bool nvfp4_volta_qpn_grouped_supported(std::int32_t, std::int32_t, const Nvfp4Qp
 }
 
 bool nvfp4_volta_qpn_project_grouped(const __nv_bfloat16*, const Nvfp4QpnPart*, std::size_t,
-                                     std::int32_t, std::int32_t, cudaStream_t) {
+                                     std::int32_t, std::int32_t, cudaStream_t, WorkspaceArena*) {
     return false;
 }
+
+std::size_t nvfp4_volta_qpn_grouped_precast_bytes(std::int32_t, std::int32_t) noexcept { return 0; }
 
 bool nvfp4_volta_qpn_fp32_pair_supported(const Weight&, const Weight&, std::int32_t,
                                          std::int32_t) noexcept {
