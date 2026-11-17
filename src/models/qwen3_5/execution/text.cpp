@@ -51,6 +51,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <initializer_list>
@@ -325,11 +326,14 @@ Tensor TextContext::peer_head_shard(std::size_t rank, std::uint32_t slot, std::s
                  reserve);
     if (peer_head_[index] == nullptr || peer_head_bytes_[index] < bytes) {
         if (peer_head_[index] != nullptr) { CUDA_CHECK(cudaFree(peer_head_[index])); }
-        int device = -1;
-        CUDA_CHECK(cudaGetDevice(&device));
-        CUDA_CHECK(cudaMalloc(&peer_head_[index], bytes));
+        // The rows live on rank 0's device: the rank that computes them stores them across the
+        // link, the push exchange's own store path, and rank 0 reads its own memory afterwards.
+        {
+            const DeviceBinding bind(ctx_.device_ids().front());
+            CUDA_CHECK(cudaMalloc(&peer_head_[index], bytes));
+        }
         peer_head_bytes_[index]  = bytes;
-        peer_head_device_[index] = device;
+        peer_head_device_[index] = ctx_.device_ids().front();
     }
     return Tensor(peer_head_[index], dtype, {rows, columns});
 }
@@ -1276,25 +1280,49 @@ void TextContext::project_head(const Tensor& hidden, const LinearParameters& who
         const std::size_t index = rank * head_slots + head_slot;
         return index < peer_head_.size() ? peer_head_[index] : nullptr;
     };
-    // NINFER_TP_PEER_HEAD: rank 0 reads each peer's rows out of that peer's own device memory over
-    // peer access, and the head link carries only the fence that orders them -- the same fence the
-    // staged path publishes with. A rank pair without peer access keeps the staged path, and so
-    // does a capture reached before the shard buffers exist (the eager pass allocates them).
+    // NINFER_TP_PEER_HEAD: each rank stores its rows of the head straight into rank 0's device
+    // memory, over the same peer store path the push exchange publishes with, and the head link
+    // carries only the fence that orders those stores with rank 0's read of them. A rank pair
+    // without peer access keeps the staged path, and so does a capture reached before the shard
+    // buffers exist (the eager pass allocates them).
     bool peer_head = peer_head_knob();
     for (std::size_t rank = 1; peer_head && rank < ranks; ++rank) {
-        // The rows move 16 bytes at a time from the peer's memory; a share or a pitch that does not
-        // divide by 16 keeps the staged path rather than a slower byte-wise read of it.
-        peer_head = ctx_.peer_access(0, rank) &&
-                    (static_cast<std::size_t>(rows_of(rank)) * value) % 16 == 0;
+        // A rank's stores into rank 0's memory need peer access the other way round.
+        peer_head = ctx_.peer_access(rank, 0);
     }
-    if (peer_head) { peer_head = static_cast<std::uint64_t>(logits.nb[1]) % 16 == 0; }
     if (peer_head) {
         cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
         CUDA_CHECK(cudaStreamIsCapturing(entry, &capturing));
         if (capturing != cudaStreamCaptureStatusNone) {
+            // A capture may only use what an earlier eager pass allocated (cudaMalloc is not
+            // capturable); a shape that arrives without its slot keeps the staged path.
             for (std::size_t rank = 1; peer_head && rank < ranks; ++rank) {
                 peer_head = peer_head_slot_of(rank) != nullptr;
             }
+        } else {
+            // Every slot of this shape now, so the capture that follows allocates nothing.
+            for (std::size_t rank = 1; peer_head && rank < ranks; ++rank) {
+                ScopedDeviceRank device_guard(ctx_, rank);
+                for (std::uint32_t head = 0; head < head_slots; ++head) {
+                    (void)peer_head_shard(rank, head, head_slots, rows_of(rank), columns,
+                                          logits.dtype, 2 * tp.heads[rank - 1].slot_bytes());
+                }
+            }
+        }
+    }
+    if (peer_head_knob()) {
+        // One line a run: whether the peer path took this call's shape, and why not when it did
+        // not -- the knob's own log, off with it.
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            std::fprintf(stderr,
+                         "ninfer: peer head %s: %zu ranks, %zu head slots, %d columns of %d rows "
+                         "(%zu B each), rank0 device %d\n",
+                         peer_head ? "on" : "off", ranks, head_slots, columns,
+                         static_cast<int>(rows_of(1)), static_cast<std::size_t>(rows_of(1)) * value *
+                                                        static_cast<std::size_t>(columns),
+                         ctx_.device_ids().front());
         }
     }
     for (std::size_t rank = 1; rank < ranks; ++rank) {
@@ -1306,14 +1334,18 @@ void TextContext::project_head(const Tensor& hidden, const LinearParameters& who
         auto scope     = work_.scope();
         Tensor replica = work_.alloc(DType::BF16, {hidden.ne[0], columns});
         runtime.forward[rank - 1].recv(replica.data, replica.bytes(), slot, ctx_.stream);
-        // Under peer_head this buffer outlives the call: rank 0 reads it after the fence below.
+        // Under peer_head `part` is rank 0's buffer, which this rank fills across the link, so the
+        // link's slot is drained *before* the store and only the fence follows it; the staged path
+        // moves its payload inside `send`, after the same wait.
+        if (peer_head) { tp.heads[rank - 1].wait_drained(head_slot, ctx_.stream); }
         Tensor part = peer_head ? peer_head_shard(rank, head_slot, head_slots, rows_of(rank),
                                                   columns, logits.dtype,
                                                   2 * tp.heads[rank - 1].slot_bytes())
                                 : work_.alloc(logits.dtype, {rows_of(rank), columns});
         project(replica, shares->shares[rank], part, work_, ctx_.stream);
-        tp.heads[rank - 1].send(part.data, peer_head ? kPeerHeadFenceBytes : part.bytes(),
-                                head_slot, ctx_.stream);
+        tp.heads[rank - 1].send(peer_head ? replica.data : part.data,
+                                peer_head ? kPeerHeadFenceBytes : part.bytes(), head_slot,
+                                ctx_.stream);
         tp.joined[rank - 1].record(ctx_.stream);
     }
     // Rank 0 projects its own rows, then takes every other rank's, through one buffer of the
@@ -1322,27 +1354,23 @@ void TextContext::project_head(const Tensor& hidden, const LinearParameters& who
     for (std::size_t rank = 0; rank < ranks; ++rank) { widest = std::max(widest, rows_of(rank)); }
     auto scope        = work_.scope();
     Tensor buffer     = work_.alloc(logits.dtype, {widest, columns});
-    const auto place  = [&](std::size_t rank) {
+    const auto place_from = [&](std::size_t rank, const void* source) {
         const auto row_bytes = static_cast<std::size_t>(rows_of(rank)) * value;
         CUDA_CHECK(cudaMemcpy2DAsync(
             static_cast<std::byte*>(logits.data) + static_cast<std::size_t>(shares->rows[rank]) * value,
-            static_cast<std::size_t>(logits.nb[1]), buffer.data, row_bytes, row_bytes,
+            static_cast<std::size_t>(logits.nb[1]), source, row_bytes, row_bytes,
             static_cast<std::size_t>(columns), cudaMemcpyDeviceToDevice, entry));
     };
+    const auto place      = [&](std::size_t rank) { place_from(rank, buffer.data); };
     Tensor own(buffer.data, logits.dtype, {rows_of(0), columns});
     project(hidden, shares->shares[0], own, work_, entry);
     place(0);
     for (std::size_t rank = 1; rank < ranks; ++rank) {
         if (peer_head) {
-            // The link's payload is the fence; the rows come over peer access, straight into place.
+            // The link's payload is the fence; the rows are already in rank 0's memory, written
+            // there across the link by the rank that computed them.
             tp.heads[rank - 1].recv(buffer.data, kPeerHeadFenceBytes, head_slot, entry);
-            const void* source = peer_head_slot_of(rank);
-            const std::int64_t row_bytes =
-                static_cast<std::int64_t>(rows_of(rank)) * static_cast<std::int64_t>(value);
-            const std::int64_t rows_at = static_cast<std::int64_t>(shares->rows[rank]) *
-                                         static_cast<std::int64_t>(value);
-            tensor_parallel_peer_place(logits.data, logits.nb[1], &source, &rows_at, row_bytes,
-                                       columns, 1, entry);
+            place_from(rank, peer_head_slot_of(rank));
             continue;
         }
         const auto bytes = static_cast<std::size_t>(rows_of(rank)) * value *

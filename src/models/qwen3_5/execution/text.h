@@ -463,10 +463,11 @@ private:
     // them into `logits`.
     void project_head(const Tensor& hidden, const LinearParameters& whole,
                       const HeadShares* shares, Tensor& logits);
-    // NINFER_TP_PEER_HEAD: rank `rank`'s `rows`x`columns` rows of a divided head, kept in that
-    // rank's own device memory under head slot `slot` (a ring of `slots`) for rank 0 to read over
-    // peer access instead of the head link's host staging. The buffer belongs to this context and
-    // is allocated on the caller's current device (the rank's) the first time it is needed.
+    // NINFER_TP_PEER_HEAD: where rank `rank`'s `rows`x`columns` rows of a divided head go, a ring
+    // of `slots` buffers under head slot `slot` in *rank 0's* device memory: the rank stores them
+    // there across the link, as the push exchange publishes, and rank 0 reads its own memory
+    // instead of the head link's host staging. The buffer belongs to this context and is allocated
+    // on rank 0's device the first time it is needed.
     Tensor peer_head_shard(std::size_t rank, std::uint32_t slot, std::size_t slots,
                            std::int32_t rows, std::int32_t columns, DType dtype,
                            std::size_t reserve);
