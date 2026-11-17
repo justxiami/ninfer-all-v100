@@ -6,9 +6,12 @@
 #include "core/device_launch.h"
 #include "core/weight_view.h"
 #include "ops/linear/nvfp4/nvfp4_prepack_sm70.h"
+#include "ops/linear/q8/q8_prepack_sm70.h"
 
 #include <array>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <set>
@@ -45,7 +48,12 @@ bool qpn_prepack_enabled() {
 std::mutex qpn_prepack_mutex;
 std::set<std::pair<const void*, const void*>> qpn_prepacked;
 
-// In-place load-time permute of one built linear weight, when NINFER_QPN_PREPACK names it.
+// NINFER_Q8_PREPACK permutes a Q8 (signed int8, one FP16 scale per 32 k) weight into the Volta QPN
+// decode GEMM's lane order at load -- the Q8 sibling of NINFER_QPN_PREPACK above, kept on its own
+// switch so the two formats can be attributed separately (ops/linear/q8/q8_prepack_sm70.h carries
+// the measurement: 681 -> 474.6 us on the 27B vocabulary shard, the fork's own number). Off by
+// default: the permuted order is unreadable by every row-split route, and only the prepacked kernel
+// q8_dispatch.cpp selects for `layout == VoltaQpnPrepacked` reads it.
 //
 // Only a weight that *is* its device object (`is_complete_weight`) is eligible: a view into a
 // parent that other parameters also read would permute bytes those readers address natively. The
@@ -77,9 +85,72 @@ void prepack_qpn_weight_object(Weight& weight) {
     qpn_prepacked.insert(key);
 }
 
+// `head` (default) covers the vocabulary shard alone, which is the fork's proven scope; `mtp` also
+// covers the MTP module's plain projections. The prepacked launcher tiles the token axis, so the
+// prompt widths that fall outside the QPN schedule are still served -- they pay one weight re-read
+// per eight-token chunk.
+bool q8_prepack_enabled() {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("NINFER_Q8_PREPACK");
+        return raw != nullptr && raw[0] != '\0' && std::strcmp(raw, "0") != 0 &&
+               std::strcmp(raw, "off") != 0;
+    }();
+    return enabled;
+}
+
+// A load-time permute rewrites one weight's own rows, so a row range of a larger parent is no less
+// safe than a whole object as long as no other parameter reads those rows natively. `single_part`
+// is that case: the view is one contiguous part of its parent (this artifact stores whole
+// [248320, 5120] tensors and each rank views its own 62080-row range). The (qdata, scales) pair set
+// below then makes sure a second LinearParameters naming the same bytes is only re-labelled.
+bool prepackable_region(const WeightView& view) {
+    return is_complete_weight(view) || view.parts.size() == 1;
+}
+
+// In-place load-time permute of one built linear weight, when NINFER_QPN_PREPACK (NVFP4, whole
+// objects only) or NINFER_Q8_PREPACK (Q8) names it.
+//
+// The loader only calls this for the plain Linear weights it builds -- the attention/GDN output
+// projections, the FFN down projection, the MTP module's projections and the heads -- which the
+// sm70/Q8 routes serve as single-destination projections at every width once packed. SwiGLU parents
+// (gate/up) and the fused multi-destination input projections are never packed here: their routes
+// read the native order and would be served permuted bytes (the input projections have their own
+// all-or-none hook below). The Q8 scope switch keeps its default to the vocabulary shard, the one
+// shape whose every consumer is the prepacked kernel.
 void prepack_qpn_weight(Weight& weight, const WeightView& view) {
-    if (!qpn_prepack_enabled() || !is_complete_weight(view)) { return; }
-    prepack_qpn_weight_object(weight);
+    if (qpn_prepack_enabled() && is_complete_weight(view) &&
+        ops::detail::nvfp4_prepack_qpn_supported(weight)) {
+        prepack_qpn_weight_object(weight);
+        return;
+    }
+    if (!q8_prepack_enabled()) { return; }
+    if (!prepackable_region(view)) { return; }
+    if (!ops::detail::q8_prepack_qpn_supported(weight)) {
+        // One line per Q8 candidate the switch saw but could not take, so a runtime log answers
+        // "did it apply" without a profiler.
+        if (weight.qtype == QType::Q8_G32_FP16 && weight.n >= 32768) {
+            std::fprintf(stderr, "[q8prepack] skipped n=%d k=%d layout=%d\n", weight.n, weight.k,
+                         static_cast<int>(weight.layout));
+        }
+        return;
+    }
+    const std::pair<const void*, const void*> key{weight.qdata, weight.scales};
+    {
+        std::lock_guard<std::mutex> lock(qpn_prepack_mutex);
+        if (qpn_prepacked.count(key) != 0) {
+            weight.layout = QuantLayout::VoltaQpnPrepacked;
+            std::fprintf(stderr, "[q8prepack] relabelled n=%d k=%d\n", weight.n, weight.k);
+            return;
+        }
+    }
+    const int device = memory_device(weight.qdata);
+    if (device < 0) { return; }
+    DeviceBinding binding(device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    ops::detail::q8_prepack_qpn_sm70(weight, nullptr);
+    std::lock_guard<std::mutex> lock(qpn_prepack_mutex);
+    qpn_prepacked.insert(key);
+    std::fprintf(stderr, "[q8prepack] applied n=%d k=%d\n", weight.n, weight.k);
 }
 
 // NINFER_QPN_PREPACK_INPUTS=1: the four pieces of a tensor-parallel rank's attention or GDN input

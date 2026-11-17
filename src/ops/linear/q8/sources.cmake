@@ -1,5 +1,6 @@
 target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/q58_qpn_launch.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/q8_prepack_sm70.cu"
   "${CMAKE_CURRENT_LIST_DIR}/q8_general.cu"
   "${CMAKE_CURRENT_LIST_DIR}/q8_mma.cu"
   "${CMAKE_CURRENT_LIST_DIR}/q8_simt.cu"

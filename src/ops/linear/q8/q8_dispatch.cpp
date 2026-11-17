@@ -1,5 +1,6 @@
 #include "ops/linear/q8/q8_dispatch.h"
 #include "ops/linear/common/route_table.h"
+#include "ops/linear/q8/q8_prepack_sm70.h"
 #include "ops/linear/q8/q8_shapes.h"
 
 #include <array>
@@ -76,6 +77,29 @@ Q8Launch select_q8_fp32_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
 
 void q8_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
                  cudaStream_t stream) {
+    // A load-time QPN prepack (ops/linear/q8/q8_prepack_sm70.h, NINFER_Q8_PREPACK) permutes the
+    // code and scale planes into the packed kernel's lane order and leaves `layout` at
+    // VoltaQpnPrepacked. No row-split reader understands those bytes -- which is also why such a
+    // weight is not `dequantizable` and never reaches the sm70 route -- so this one kernel serves
+    // every width here, tiling the token axis itself.
+    if (w.layout == QuantLayout::VoltaQpnPrepacked) {
+        if (x.dtype != DType::BF16 || x.data == nullptr || !x.is_contiguous() || x.ne[2] != 1 ||
+            x.ne[3] != 1 || x.ne[1] < 1) {
+            throw std::invalid_argument(
+                "q8 linear: a QPN-prepacked weight needs a contiguous BF16 activation");
+        }
+        if (out.data == nullptr || out.ne[0] != w.n || out.ne[2] != 1 || out.ne[3] != 1 ||
+            out.nb[1] != static_cast<std::int64_t>(w.n) * dtype_size(out.dtype)) {
+            throw std::invalid_argument(
+                "q8 linear: a QPN-prepacked weight needs a plain contiguous [n, t] destination");
+        }
+        const auto* input = static_cast<const __nv_bfloat16*>(x.data);
+        q8_qpn_prepacked_project(input, w, out.data,
+                                 out.dtype == DType::FP32 ? Q8PrepackedOutput::Fp32
+                                                          : Q8PrepackedOutput::Bf16,
+                                 w.n, x.ne[1], stream);
+        return;
+    }
     const Q8Launch launch = out.dtype == DType::FP32 ? select_q8_fp32_launch(w.n, w.k, x.ne[1])
                                                      : select_q8_launch(w.n, w.k, x.ne[1], policy);
     launch(x, w, out, stream);
