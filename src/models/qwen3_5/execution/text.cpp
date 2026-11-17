@@ -2141,12 +2141,18 @@ bool TextContext::mtp_draft_graph_capture(MtpDraftGraph& step, std::uint32_t vis
     return true;
 }
 
-// The launcher decomposes CausalAttentionExecutionEnvelope into kernel scalars, so a replay rewrites
-// those: `logical_capacity` (attention, argument 13) and `visible_capacity` (reducer, argument 9)
-// both carry max_visible_keys, i.e. this round's window. The wave count (arguments 14 and 11) is
-// derived from the same window by a host helper this translation unit cannot call, so a capture is
-// retaken whenever the window leaves the 256-position band it was taken in -- coarser than any
-// input of that helper, which is what keeps the captured wave count valid.
+// NOT USABLE AS WRITTEN -- kept only as a prefill-side experiment, and it must stay off. Two
+// independent findings close it:
+//   1. On the decode path the draft steps are already CUDA graph nodes (every q4_volta_qpn,
+//      mtp_pack_fc_input and MTP-attention launch in a 970-round trace carries a graphNodeId);
+//      this function's caller is reached on the prefill's last chunk only.
+//   2. Even there the patch is incomplete: within a 256-position band the attention launch's
+//      `splits` -- and therefore the node's gridDim -- changes every 32 positions, and a stale grid
+//      is silently wrong (a split the window needs is not covered), not a crash. Rewriting grid and
+//      capacity together, or clamping the envelope to a constant window, would be the fix; neither
+//      is worth doing for a phase that is already captured.
+// What it does today: `logical_capacity` (attention, argument 13) and `visible_capacity` (reducer,
+// argument 9) both carry max_visible_keys, i.e. this round's window.
 bool TextContext::mtp_draft_graph_patch(MtpDraftGraph& step, std::uint32_t visible) {
     constexpr std::uint32_t kWindowBand = 256;
     if (!step.ready || visible / kWindowBand != step.visible / kWindowBand) { return false; }
