@@ -1,4 +1,5 @@
 #include "models/qwen3_5/execution/parameters.h"
+#include "models/qwen3_5/execution/mtp_fused_attn_in.h"
 #include "models/qwen3_5/execution/rotation.h"
 #include "core/qtype.h"
 
@@ -752,6 +753,15 @@ public:
         }
         if (model_.config().text.architecture == Architecture::Qwen3_5) {
             out.projection.rows = {linear(a.query), linear(a.key), linear(a.gate), linear(a.value)};
+            // NINFER_MTP_ATTN_IN_FUSED=1: one n=3584 GEMM per MTP step instead of four
+            // (n=1536/256/1536/256). `unpacked()` in mtp.cpp is false once `packed` carries a real
+            // plane, so that branch -- one `ops::linear` plus mtp_split_attn_in -- takes over; the
+            // `rows` stay for the divided path and for the workspace sizing that expects them. See
+            // execution/mtp_fused_attn_in.h for why it is bit-identical and why the plane is
+            // allocated here rather than owned.
+            if (auto fused = fuse_q8_attention_rows(*out.projection.rows, "mtp/attention")) {
+                out.projection.packed = std::move(*fused);
+            }
         }
         out.query_norm  = tensor(a.query_norm);
         out.key_norm    = tensor(a.key_norm);
