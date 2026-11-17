@@ -79,16 +79,23 @@ void copy_i32(const std::int32_t* source, Tensor& destination, cudaStream_t stre
                                cudaMemcpyHostToDevice, stream));
 }
 
-// NINFER_TP_PEER_HEAD: a divided head's owner reads the other ranks' rows out of their own device
-// memory over peer access, instead of through the head link's host staging, which moves the rows
-// over PCIe twice (see docs/ninfer_all_phase_b_2026-11-17/r3_tail.md). Read once; off unless set,
-// and `project_head` keeps the staged path wherever a rank pair has no peer access.
-bool peer_head_knob() {
-    static const bool enabled = [] {
+// NINFER_TP_PEER_HEAD: a divided head's rows move between the ranks over the link instead of
+// through the head link's host staging, which carries them over PCIe twice (see
+// docs/ninfer_all_phase_b_2026-11-17/r3_tail.md). Read once. 0 (or unset) keeps the staged path;
+// 1 is the full path: each rank stores its rows into rank 0's device memory and rank 0 copies them
+// from its own memory. The other values are the startup bisect's arms, which read stale rows:
+//   2  the peers store their rows as 1 does, but rank 0 never reads them back;
+//   3  no store at all: the peers' rows stay in their own memory and the link carries only a fence;
+//   4  the rows cross into rank 0's buffer by a copy rather than by the projection's own stores.
+int peer_head_mode() {
+    static const int mode = [] {
         const char* raw = std::getenv("NINFER_TP_PEER_HEAD");
-        return raw != nullptr && raw[0] != '\0' && !(raw[0] == '0' && raw[1] == '\0');
+        if (raw == nullptr || raw[0] == '\0') { return 0; }
+        if (raw[0] == '0' && raw[1] == '\0') { return 0; }
+        if (raw[0] >= '2' && raw[0] <= '9' && raw[1] == '\0') { return raw[0] - '0'; }
+        return 1;
     }();
-    return enabled;
+    return mode;
 }
 
 // Bytes a head link carries as the fence that orders a peer's rows with rank 0's read of them: the
@@ -319,21 +326,22 @@ Tensor TextContext::peer_head_shard(std::size_t rank, std::uint32_t slot, std::s
         peer_head_bytes_.resize(index + 1, 0);
         peer_head_device_.resize(index + 1, -1);
     }
-    // Room for every shape the link may carry, so no capture ever meets a reallocation.
+    // Room for every shape the link may carry, so no capture ever meets a reallocation; a shape
+    // that arrives without it keeps the staged path instead (the callers ask first).
     const std::size_t bytes =
         std::max(static_cast<std::size_t>(rows) * static_cast<std::size_t>(columns) *
                      dtype_size(dtype),
                  reserve);
-    if (peer_head_[index] == nullptr || peer_head_bytes_[index] < bytes) {
-        if (peer_head_[index] != nullptr) { CUDA_CHECK(cudaFree(peer_head_[index])); }
+    if (peer_head_[index] == nullptr) {
         // The rows live on rank 0's device: the rank that computes them stores them across the
         // link, the push exchange's own store path, and rank 0 reads its own memory afterwards.
-        {
-            const DeviceBinding bind(ctx_.device_ids().front());
-            CUDA_CHECK(cudaMalloc(&peer_head_[index], bytes));
-        }
+        const DeviceBinding bind(ctx_.device_ids().front());
+        CUDA_CHECK(cudaMalloc(&peer_head_[index], bytes));
         peer_head_bytes_[index]  = bytes;
         peer_head_device_[index] = ctx_.device_ids().front();
+    }
+    if (peer_head_bytes_[index] < bytes) {
+        throw std::logic_error("a peer head shard is smaller than the shape it must carry");
     }
     return Tensor(peer_head_[index], dtype, {rows, columns});
 }
@@ -1285,11 +1293,24 @@ void TextContext::project_head(const Tensor& hidden, const LinearParameters& who
     // carries only the fence that orders those stores with rank 0's read of them. A rank pair
     // without peer access keeps the staged path, and so does a capture reached before the shard
     // buffers exist (the eager pass allocates them).
-    bool peer_head = peer_head_knob();
+    const int peer_mode = peer_head_mode();
+    bool peer_head      = peer_mode >= 1;
     for (std::size_t rank = 1; peer_head && rank < ranks; ++rank) {
         // A rank's stores into rank 0's memory need peer access the other way round.
         peer_head = ctx_.peer_access(rank, 0);
     }
+    // Room a shard takes: sixteen columns of the rank's rows, the widest batch a decode step
+    // presents. A wider shape keeps the staged path rather than reallocating under a capture.
+    const auto shard_room = [&](std::size_t rank) {
+        return static_cast<std::size_t>(rows_of(rank)) * 16 * value;
+    };
+    const auto shard_has_room = [&](std::size_t rank) {
+        const std::size_t index = rank * head_slots + head_slot;
+        const std::size_t bytes = static_cast<std::size_t>(rows_of(rank)) *
+                                  static_cast<std::size_t>(columns) * value;
+        return index < peer_head_.size() && peer_head_[index] != nullptr &&
+               peer_head_bytes_[index] >= bytes;
+    };
     if (peer_head) {
         cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
         CUDA_CHECK(cudaStreamIsCapturing(entry, &capturing));
@@ -1297,7 +1318,7 @@ void TextContext::project_head(const Tensor& hidden, const LinearParameters& who
             // A capture may only use what an earlier eager pass allocated (cudaMalloc is not
             // capturable); a shape that arrives without its slot keeps the staged path.
             for (std::size_t rank = 1; peer_head && rank < ranks; ++rank) {
-                peer_head = peer_head_slot_of(rank) != nullptr;
+                peer_head = shard_has_room(rank);
             }
         } else {
             // Every slot of this shape now, so the capture that follows allocates nothing.
@@ -1305,23 +1326,29 @@ void TextContext::project_head(const Tensor& hidden, const LinearParameters& who
                 ScopedDeviceRank device_guard(ctx_, rank);
                 for (std::uint32_t head = 0; head < head_slots; ++head) {
                     (void)peer_head_shard(rank, head, head_slots, rows_of(rank), columns,
-                                          logits.dtype, 2 * tp.heads[rank - 1].slot_bytes());
+                                          logits.dtype, shard_room(rank));
                 }
             }
         }
     }
-    if (peer_head_knob()) {
-        // One line a run: whether the peer path took this call's shape, and why not when it did
-        // not -- the knob's own log, off with it.
+    // The startup bisect's arms, all on stale rows except mode 1 and 4: 2 leaves the read-back out,
+    // 3 leaves the store out too, and 4 moves the rows with a copy instead of the projection's
+    // stores, which says whether it is the store path or the buffer that a crash comes from.
+    const bool peer_store    = peer_head && peer_mode <= 2;
+    const bool peer_copy     = peer_head && peer_mode == 4;
+    const bool peer_readback = peer_head && (peer_mode == 1 || peer_mode == 4);
+    if (peer_mode != 0) {
+        // One line a run: which path this call took and with what shape -- the knob's own log.
         static bool logged = false;
         if (!logged) {
             logged = true;
             std::fprintf(stderr,
-                         "ninfer: peer head %s: %zu ranks, %zu head slots, %d columns of %d rows "
-                         "(%zu B each), rank0 device %d\n",
-                         peer_head ? "on" : "off", ranks, head_slots, columns,
-                         static_cast<int>(rows_of(1)), static_cast<std::size_t>(rows_of(1)) * value *
-                                                        static_cast<std::size_t>(columns),
+                         "ninfer: peer head mode %d (%s): %zu ranks, %zu head slots, %d columns "
+                         "of %d rows (%zu B each), rank0 device %d\n",
+                         peer_mode, peer_head ? "on" : "off (staged path)", ranks, head_slots,
+                         columns, static_cast<int>(rows_of(1)),
+                         static_cast<std::size_t>(rows_of(1)) * value *
+                             static_cast<std::size_t>(columns),
                          ctx_.device_ids().front());
         }
     }
@@ -1334,17 +1361,21 @@ void TextContext::project_head(const Tensor& hidden, const LinearParameters& who
         auto scope     = work_.scope();
         Tensor replica = work_.alloc(DType::BF16, {hidden.ne[0], columns});
         runtime.forward[rank - 1].recv(replica.data, replica.bytes(), slot, ctx_.stream);
-        // Under peer_head `part` is rank 0's buffer, which this rank fills across the link, so the
+        // Under the store `part` is rank 0's buffer, which this rank fills across the link, so the
         // link's slot is drained *before* the store and only the fence follows it; the staged path
         // moves its payload inside `send`, after the same wait.
-        if (peer_head) { tp.heads[rank - 1].wait_drained(head_slot, ctx_.stream); }
-        Tensor part = peer_head ? peer_head_shard(rank, head_slot, head_slots, rows_of(rank),
-                                                  columns, logits.dtype,
-                                                  2 * tp.heads[rank - 1].slot_bytes())
-                                : work_.alloc(logits.dtype, {rows_of(rank), columns});
-        project(replica, shares->shares[rank], part, work_, ctx_.stream);
-        tp.heads[rank - 1].send(peer_head ? replica.data : part.data,
-                                peer_head ? kPeerHeadFenceBytes : part.bytes(), head_slot,
+        if (peer_store || peer_copy) { tp.heads[rank - 1].wait_drained(head_slot, ctx_.stream); }
+        Tensor local = work_.alloc(logits.dtype, {rows_of(rank), columns});
+        Tensor target = peer_store ? peer_head_shard(rank, head_slot, head_slots, rows_of(rank),
+                                                    columns, logits.dtype, shard_room(rank))
+                                   : local;
+        project(replica, shares->shares[rank], target, work_, ctx_.stream);
+        if (peer_copy) {
+            CUDA_CHECK(cudaMemcpyAsync(peer_head_slot_of(rank), local.data, local.bytes(),
+                                       cudaMemcpyDeviceToDevice, ctx_.stream));
+        }
+        tp.heads[rank - 1].send((peer_store || peer_copy) ? replica.data : target.data,
+                                peer_head ? kPeerHeadFenceBytes : target.bytes(), head_slot,
                                 ctx_.stream);
         tp.joined[rank - 1].record(ctx_.stream);
     }
@@ -1370,7 +1401,7 @@ void TextContext::project_head(const Tensor& hidden, const LinearParameters& who
             // The link's payload is the fence; the rows are already in rank 0's memory, written
             // there across the link by the rank that computed them.
             tp.heads[rank - 1].recv(buffer.data, kPeerHeadFenceBytes, head_slot, entry);
-            place_from(rank, peer_head_slot_of(rank));
+            if (peer_readback) { place_from(rank, peer_head_slot_of(rank)); } else { place(rank); }
             continue;
         }
         const auto bytes = static_cast<std::size_t>(rows_of(rank)) * value *
