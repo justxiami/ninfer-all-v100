@@ -549,6 +549,20 @@ private:
 // Each rank's free device memory now, shared evenly by the ranks one card holds.
 [[nodiscard]] std::vector<std::uint64_t> rank_free_bytes(const DeviceContext& context);
 
+// NINFER_TP_PEER_HEAD: one rank's rows of a divided head, read from that rank's own device memory
+// (over peer access) instead of through a head link's host staging, into the owner's logits.
+//
+// `sources[r]` holds rank r's shard: `columns` contiguous runs of `row_bytes` bytes, column c at
+// `c * row_bytes` -- the layout a divisible head's `project_head` produces. The call writes each
+// run into `out`, whose column c starts `c * column_bytes` bytes in, beginning at
+// `row_offsets[r]`: exactly the rows and columns the host-staged place copies. `count` sources,
+// at most kMaxRanks, one per grid row; a call with no bytes copies nothing. Every pointer is read
+// on the caller's current device, and a `sources[r]` that names another device's memory needs peer
+// access from it, which is what the caller checks before it chooses this path.
+void tensor_parallel_peer_place(void* out, std::int64_t column_bytes, const void* const* sources,
+                                const std::int64_t* row_offsets, std::int64_t row_bytes,
+                                std::int32_t columns, std::size_t count, cudaStream_t stream);
+
 // "host", "peer-read", "peer-write" (Auto: "auto"); "words", "whole", "scatter", "scatter-flags".
 [[nodiscard]] const char* tensor_parallel_transport_name(TensorParallelTransport transport) noexcept;
 [[nodiscard]] const char* tensor_parallel_form_name(TensorParallelForm form) noexcept;

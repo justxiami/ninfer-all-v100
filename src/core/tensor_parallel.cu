@@ -253,6 +253,13 @@ __global__ void tensor_parallel_gather_kernel(unsigned char* __restrict__ out, G
     for (std::int64_t b = tail + thread; b < bytes; b += stride) { destination[b] = source[b]; }
 }
 
+// NINFER_TP_PEER_HEAD: each source's rows of a divided head, one column per grid plane, copied
+// from wherever the source lies -- another device's memory under peer access, as a peer read.
+struct PeerPlaceSet {
+    const unsigned char* source[kMaxRanks];
+    std::int64_t offset[kMaxRanks];
+};
+
 struct CopySet {
     unsigned char* destination[kMaxRanks];
     const unsigned char* source[kMaxRanks];
@@ -369,6 +376,34 @@ __device__ __forceinline__ float4 push_ar_values(const uint4& pack) {
     return {__uint_as_float(pack.x), __uint_as_float(pack.y), __uint_as_float(pack.z),
             __uint_as_float(pack.w)};
 }
+
+// Plane (y, z) copies column z of source y into `out` at that rank's rows: `row_bytes` bytes,
+// 16 at a time where `vector` says every pointer and pitch allows it. The source may be another
+// device's memory, and that buffer is reused by the next exchange of the same slot, so it is read
+// with the same volatile 16-byte accesses the push exchange polls its mailbox with: a cached line
+// from the previous exchange would be a stale row.
+__global__ void tensor_parallel_peer_place_kernel(unsigned char* __restrict__ out,
+                                                  std::int64_t column_bytes,
+                                                  std::int64_t row_bytes, bool vector,
+                                                  PeerPlaceSet set) {
+    const unsigned char* source = set.source[blockIdx.y] + blockIdx.z * row_bytes;
+    unsigned char* destination  = out + set.offset[blockIdx.y] + blockIdx.z * column_bytes;
+    const std::int64_t stride   = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+    const std::int64_t thread   = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    std::int64_t tail           = 0;
+    if (vector) {
+        const std::int64_t words = row_bytes / 16;
+        for (std::int64_t w = thread; w < words; w += stride) {
+            const uint4 value = load_volatile16(source + 16 * w);
+            reinterpret_cast<uint4*>(destination)[w] = value;
+        }
+        tail = words * 16;
+    }
+    for (std::int64_t b = tail + thread; b < row_bytes; b += stride) {
+        destination[b] = source[b];
+    }
+}
+
 
 // NINFER_TP_PUSH_AR: one rank's whole exchange of `quads` 16-byte packs -- no flag, no fence and
 // no second kernel (see TensorParallelPushAr in core/tensor_parallel.h). Every rank first stores
@@ -1288,6 +1323,32 @@ constexpr TensorParallelForm kForms[] = {TensorParallelForm::Words, TensorParall
                                          TensorParallelForm::ScatterFlags};
 
 } // namespace
+
+void tensor_parallel_peer_place(void* out, std::int64_t column_bytes, const void* const* sources,
+                                const std::int64_t* row_offsets, std::int64_t row_bytes,
+                                std::int32_t columns, std::size_t count, cudaStream_t stream) {
+    if (out == nullptr || count == 0 || columns <= 0 || row_bytes <= 0) { return; }
+    if (count > kMaxRanks) { count = kMaxRanks; }
+    PeerPlaceSet set{};
+    bool vector = aligned(out, 16) && column_bytes % 16 == 0 && row_bytes % 16 == 0;
+    for (std::size_t r = 0; r < count; ++r) {
+        if (sources[r] == nullptr || row_offsets[r] < 0) {
+            throw std::invalid_argument("a peer place needs one source per rank");
+        }
+        set.source[r] = static_cast<const unsigned char*>(sources[r]);
+        set.offset[r] = row_offsets[r];
+        vector        = vector && aligned(sources[r], 16) && row_offsets[r] % 16 == 0;
+    }
+    constexpr int kBlock      = 256;
+    const std::int64_t items  = vector ? (row_bytes + 15) / 16 : row_bytes;
+    const std::int64_t blocks = std::min<std::int64_t>((items + kBlock - 1) / kBlock, 1024);
+    tensor_parallel_peer_place_kernel<<<dim3(static_cast<unsigned>(blocks),
+                                             static_cast<unsigned>(count),
+                                             static_cast<unsigned>(columns)),
+                                        kBlock, 0, stream>>>(
+        static_cast<unsigned char*>(out), column_bytes, row_bytes, vector, set);
+    check(cudaGetLastError(), "peer place launch");
+}
 
 const char* tensor_parallel_transport_name(TensorParallelTransport transport) noexcept {
     switch (transport) {

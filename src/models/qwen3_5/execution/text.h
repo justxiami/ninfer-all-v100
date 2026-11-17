@@ -463,6 +463,14 @@ private:
     // them into `logits`.
     void project_head(const Tensor& hidden, const LinearParameters& whole,
                       const HeadShares* shares, Tensor& logits);
+    // NINFER_TP_PEER_HEAD: rank `rank`'s `rows`x`columns` rows of a divided head, kept in that
+    // rank's own device memory under head slot `slot` (a ring of `slots`) for rank 0 to read over
+    // peer access instead of the head link's host staging. The buffer belongs to this context and
+    // is allocated on the caller's current device (the rank's) the first time it is needed.
+    Tensor peer_head_shard(std::size_t rank, std::uint32_t slot, std::size_t slots,
+                           std::int32_t rows, std::int32_t columns, DType dtype,
+                           std::size_t reserve);
+    void release_peer_head_shards() noexcept;
 
     struct MultimodalPrefill {
         std::span<const int> token_ids;
@@ -564,6 +572,11 @@ private:
     // projections write their FP32 partial instead of adding to the residual.
     std::size_t tensor_rank_  = 0;
     Tensor* residual_partial_ = nullptr;
+    // NINFER_TP_PEER_HEAD: every rank's rows of a divided head, [rank * slots + slot], in that
+    // rank's own device memory (see peer_head_shard), and the device each was allocated on.
+    std::vector<void*> peer_head_;
+    std::vector<std::size_t> peer_head_bytes_;
+    std::vector<int> peer_head_device_;
     // A position-split attention pass: where the rank's attention writes its FP32 partial output
     // (ops::causal_attention_partial_elements) and where it keeps its query heads' gates [256,
     // heads, T] for attn_merge_output, in place of the output projection.
