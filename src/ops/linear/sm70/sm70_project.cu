@@ -247,6 +247,15 @@ void qpn_trace(const char* what, const Weight& w, const Activation& x) {
                  static_cast<double>(w.weight_scale_divisor), static_cast<const void*>(x.bf16),
                  static_cast<const void*>(x.data), "n/a");
 }
+// NINFER_QPN_Q48: on by default; =0 sends the Q8/Q4 decode widths back to the rowsplit SIMT route.
+bool q48_qpn_enabled() {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("NINFER_QPN_Q48");
+        return raw == nullptr || raw[0] == '\0' || std::strcmp(raw, "0") != 0;
+    }();
+    return enabled;
+}
+
 
 // 0 = not this route, 1 = NVFP4 QPN, 2 = Q8/Q4 QPN (the QPN2 family's three members).
 int qpn_route(const Activation& x, const Weight& w, std::span<const Destination> d) {
@@ -288,6 +297,11 @@ int qpn_route(const Activation& x, const Weight& w, std::span<const Destination>
         return 1;
     }
     if (w.qtype == QType::Q8_G32_FP16 || w.qtype == QType::Q4_G64_FP16) {
+        // NINFER_QPN_Q48=0 keeps the Q8/Q4 decode widths on the route they took before the Q48 port
+        // (the rowsplit SIMT kernels), so the two can be compared in one binary. The production
+        // fork splits the two duties -- a QPN kernel for the output head, a rowsplit SIMT one for
+        // the draft module -- and this switch is how that split is measured here.
+        if (!q48_qpn_enabled()) { qpn_trace("q48-env-off", w, x); return 0; }
         if (!v100_qpn_q48_supported(w, x.tokens)) { qpn_trace("q48-unsupported", w, x); return 0; }
         qpn_trace("ACCEPT-q48", w, x);
         return 2;
