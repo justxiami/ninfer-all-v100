@@ -102,12 +102,46 @@ int peer_head_mode() {
     return mode;
 }
 
+// NINFER_TP_PEER_HEAD is **known to fault** in this machine's warm-up (cudaErrorIllegalAddress at
+// `device.cu:572`, the first `project_head` call) on every form tried: rank 0 reading the peers'
+// shares, each rank's projection storing them into rank 0's memory, and a kernel's volatile 16-byte
+// stores of rows already computed locally, all ordered by the head link's fence. It is off by
+// default and its code stays as the record of that; see docs/ninfer_all_phase_b_2026-11-17/
+// r3_tail.md. The arms below are what the last bisect needed, and `peer_head_trace` names what the
+// path about to run touches, so an attempt on another machine starts from attributes.
+enum PeerHeadMode : int {
+    kPeerHeadEpilogue = 2,  // the projection stores the rows into rank 0's memory itself
+    kPeerHeadFence    = 3,  // only the link's fence runs; rank 0 places stale rows
+    kPeerHeadCopy     = 4,  // cudaMemcpyAsync moves the rows instead of a kernel
+    kPeerHeadStore    = 5,  // the full path (also 1)
+    kPeerHeadSkip     = 6,  // no store at all; rank 0 reads its own (unwritten) buffer
+    kPeerHeadStore16  = 7,  // one 16-byte pack stored, then the same read-back
+};
+
+// One line per shape for the first `kPeerHeadTraceLines` calls: the device each side runs on and
+// what cudaPointerGetAttributes says about the buffer, printed before the kernel that faults.
+void peer_head_trace(int mode, std::size_t rank, int device, const void* destination,
+                     const void* source, std::size_t bytes) {
+    constexpr int kPeerHeadTraceLines = 6;
+    static int printed                = 0;
+    if (printed >= kPeerHeadTraceLines) { return; }
+    ++printed;
+    cudaPointerAttributes attributes{};
+    const cudaError_t status = cudaPointerGetAttributes(&attributes, destination);
+    (void)cudaGetLastError();
+    std::fprintf(stderr,
+                 "[peer-head] mode %d rank %zu: runs on device %d, buffer %p (%s: device %d, type "
+                 "%d), source %p, %zu bytes\n",
+                 mode, rank, device, destination,
+                 status == cudaSuccess ? "ok" : cudaGetErrorName(status),
+                 status == cudaSuccess ? attributes.device : -1,
+                 status == cudaSuccess ? static_cast<int>(attributes.type) : -1, source, bytes);
+    std::fflush(stderr);
+}
+
 // Bytes a head link carries as the fence that orders a peer's rows with rank 0's read of them: the
 // data itself travels over peer access, so the link's payload is left out of the way.
 constexpr std::size_t kPeerHeadFenceBytes = 8;
-
-// The bisect arm whose rows a kernel stores into rank 0's memory (see peer_head_mode).
-constexpr int kPeerHeadStore = 5;
 
 void require_tensor_shape(const Tensor& t, DType dtype, std::initializer_list<std::int32_t> shape,
                           const char* label) {
@@ -1425,24 +1459,29 @@ void TextContext::project_head(const Tensor& hidden, const LinearParameters& who
             for (std::size_t rank = 1; peer_head && rank < ranks; ++rank) {
                 ScopedDeviceRank device_guard(ctx_, rank);
                 for (std::uint32_t head = 0; head < head_slots; ++head) {
+                    // Always rank 0's device: the arms that store into it are the ones under
+                    // test, and a buffer on the peer's own device would silently not be one.
                     (void)peer_head_shard(rank, head, head_slots, rows_of(rank), columns,
-                                          logits.dtype, shard_room(rank),
-                                          peer_mode == 1 || peer_mode == kPeerHeadStore);
+                                          logits.dtype, shard_room(rank), true);
                 }
             }
         }
     }
-    // The startup bisect's arms, all on stale rows except mode 1 and 4: 2 leaves the read-back out,
-    // 3 leaves the store out too, and 4 moves the rows with a copy instead of the projection's
-    // stores, which says whether it is the store path or the buffer that a crash comes from.
-    // The full path, and arm 5's alias of it: the rank projects into its own memory, then a kernel
-    // stores the rows into rank 0's with the push exchange's volatile 16-byte stores -- the only
-    // cross-link write proven inside a capture. 2 stores the same rows straight from the projection
-    // and leaves the read-back out; 4 moves them with a copy instead of a kernel; 3 moves nothing.
+    // The startup bisect's arms (see PeerHeadMode), all on stale rows except 1/4/5: 2 has the
+    // projection store the rows into rank 0's buffer, 3 runs only the fence, 4 moves the rows with
+    // a copy instead of a kernel, 6 stores nothing at all and still reads rank 0's buffer back, and
+    // 7 stores one 16-byte pack. Together they say whether the fault is the store, the buffer, or
+    // the read-back. 1 (and 5, its alias) is the full path: the rank projects into its own memory,
+    // a kernel stores the rows into rank 0's with the push exchange's volatile 16-byte stores --
+    // the only cross-link write proven inside a capture -- and rank 0 copies them from its memory.
+    const bool peer_scoped   = peer_head && peer_mode != 0;
+    const bool peer_epilogue = peer_head && peer_mode == kPeerHeadEpilogue;
     const bool peer_links    = peer_head && (peer_mode == 1 || peer_mode == kPeerHeadStore);
-    const bool peer_store    = peer_head && peer_mode == 2;
-    const bool peer_copy     = peer_head && peer_mode == 4;
-    const bool peer_readback = peer_head && (peer_mode == 1 || peer_mode == 4 || peer_links);
+    const bool peer_copy     = peer_head && peer_mode == kPeerHeadCopy;
+    const bool peer_write16  = peer_head && peer_mode == kPeerHeadStore16;
+    // Every arm but the fence-only one reads the shard buffer back into the logits (stale rows for
+    // the arms that do not store); the fence-only arm places the staged buffer, as at the start.
+    const bool peer_readback = peer_head && peer_mode != kPeerHeadFence;
     if (peer_mode != 0) {
         // One line a run: which path this call took and with what shape -- the knob's own log.
         static bool logged = false;
@@ -1470,14 +1509,24 @@ void TextContext::project_head(const Tensor& hidden, const LinearParameters& who
         // Under the store `part` is rank 0's buffer, which this rank fills across the link, so the
         // link's slot is drained *before* the store and only the fence follows it; the staged path
         // moves its payload inside `send`, after the same wait.
-        if (peer_store || peer_copy || peer_links) {
+        if (peer_scoped && peer_mode != kPeerHeadFence) {
             tp.heads[rank - 1].wait_drained(head_slot, ctx_.stream);
         }
         Tensor local = work_.alloc(logits.dtype, {rows_of(rank), columns});
-        Tensor target = peer_store ? peer_head_shard(rank, head_slot, head_slots, rows_of(rank),
-                                                    columns, logits.dtype, shard_room(rank), true)
-                                   : local;
+        // The epilogue arm projects straight into rank 0's buffer; every other arm projects into
+        // this rank's own memory and moves the rows afterwards (or not at all).
+        Tensor target = peer_epilogue
+                            ? peer_head_shard(rank, head_slot, head_slots, rows_of(rank), columns,
+                                              logits.dtype, shard_room(rank), true)
+                            : local;
         project(replica, shares->shares[rank], target, work_, ctx_.stream);
+        if (peer_scoped) {
+            int device = -1;
+            CUDA_CHECK(cudaGetDevice(&device));
+            peer_head_trace(peer_mode, rank, device, peer_head_slot_of(rank), local.data,
+                            static_cast<std::size_t>(rows_of(rank)) * value *
+                                static_cast<std::size_t>(columns));
+        }
         if (peer_copy) {
             CUDA_CHECK(cudaMemcpyAsync(peer_head_slot_of(rank), local.data, local.bytes(),
                                        cudaMemcpyDeviceToDevice, ctx_.stream));
@@ -1487,8 +1536,11 @@ void TextContext::project_head(const Tensor& hidden, const LinearParameters& who
                                         ctx_.stream)) {
             throw std::logic_error("a peer head store is not a whole number of 16-byte packs");
         }
-        tp.heads[rank - 1].send((peer_store || peer_copy || peer_links) ? replica.data
-                                                                         : target.data,
+        if (peer_write16 &&
+            !tensor_parallel_peer_store(peer_head_slot_of(rank), local.data, 16, ctx_.stream)) {
+            throw std::logic_error("a peer head store is not a whole number of 16-byte packs");
+        }
+        tp.heads[rank - 1].send(peer_scoped ? replica.data : target.data,
                                 peer_head ? kPeerHeadFenceBytes : target.bytes(), head_slot,
                                 ctx_.stream);
         tp.joined[rank - 1].record(ctx_.stream);
