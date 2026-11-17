@@ -304,9 +304,14 @@ bool pair_fused_enabled() {
 // `NINFER_QPN_PAIR_GROUPED=1` (default 0): one grouped launch for a pair of *prepacked* parents.
 // Read once, like the other switches.
 bool pair_grouped_enabled() {
+    // Default on (measured -0.25 ms/round, byte-identical); NINFER_QPN_PAIR_GROUPED=0 restores the
+    // two per-parent launches. This is the second reader of the switch -- ops/linear/nvfp4's
+    // nvfp4_volta_qpn_fp32_pair_enabled() gates the launcher, this one the caller -- and both must
+    // agree on the default or the default run silently keeps the two-launch path.
     static const bool enabled = [] {
         const char* raw = std::getenv("NINFER_QPN_PAIR_GROUPED");
-        return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
+        if (raw == nullptr || raw[0] == '\0') { return true; }
+        return std::strcmp(raw, "0") != 0 && std::strcmp(raw, "off") != 0;
     }();
     return enabled;
 }
