@@ -123,9 +123,14 @@ __global__ __launch_bounds__(Q4VoltaQpnSchedule::kThreads, 8) void q4_volta_qpn_
     const std::uint8_t* tile_codes =
         Prepacked ? codes + static_cast<std::int64_t>(blockIdx.x) * padded_groups * kTileBytes
                   : nullptr;
+    // One scale word per (tile, group, lane): the tile stride is 32 lanes x 32 groups-worth of
+    // words, i.e. `padded_groups * 32` ELEMENTS -- kScaleBytesPerGroup of them per element. Writing
+    // it as a byte offset on `scales` and then indexing as uint16 is how this read was half the
+    // right stride for a day: every tile but the first took its neighbour's scales.
     const std::uint16_t* tile_scales =
         Prepacked ? reinterpret_cast<const std::uint16_t*>(
-                        scales + static_cast<std::int64_t>(blockIdx.x) * padded_groups * 32)
+                        scales + static_cast<std::int64_t>(blockIdx.x) * padded_groups * 32 *
+                                     Q4RowSplitStorage::kScaleBytesPerGroup)
                   : nullptr;
     const int lane_in_tile = static_cast<int>(lane);
 
