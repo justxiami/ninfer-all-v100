@@ -12,6 +12,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace ninfer::ops::detail {
@@ -39,5 +40,30 @@ void nvfp4_volta_qpn_project_direct_fp32(const __nv_bfloat16* x, const Weight& w
                                          const TensorParallelPushTargets* push = nullptr);
 
 void launch_nvfp4_volta_qpn(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
+
+// NINFER_QPN_GROUPED: one decode-width launch over several projections that share their activation,
+// their k and their narrow schedule, in place of one launch per shard. The production fork covers a
+// layer's q/k/v/z shards in one kernel (n=4096 at its GDN layers); on this engine each shard on its
+// own pays the narrow main loop's ~18.6 us per-launch floor, four times a layer. Each part writes
+// its own rows of its own destination, with that destination's leading dimension, so the arithmetic
+// per value -- and therefore every output -- is the single-shape launch's, bit for bit.
+struct Nvfp4QpnPart {
+    const Weight* weight;
+    __nv_bfloat16* out;  // this part's first row of the destination
+    std::int32_t rows;   // the destination's leading dimension
+};
+
+// Whether `parts` may take one launch: all NVFP4 in the checkpoint-native layout, one k, the narrow
+// schedule's shape gate, and every destination a BF16 plane. Off unless NINFER_QPN_GROUPED is set.
+[[nodiscard]] bool nvfp4_volta_qpn_grouped_supported(std::int32_t k, std::int32_t t,
+                                                     const Nvfp4QpnPart* parts,
+                                                     std::size_t count) noexcept;
+
+// Launches the group, or returns false where `nvfp4_volta_qpn_grouped_supported` says no -- the
+// caller then runs the parts one at a time, exactly as before.
+[[nodiscard]] bool nvfp4_volta_qpn_project_grouped(const __nv_bfloat16* x,
+                                                   const Nvfp4QpnPart* parts, std::size_t count,
+                                                   std::int32_t k, std::int32_t t,
+                                                   cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

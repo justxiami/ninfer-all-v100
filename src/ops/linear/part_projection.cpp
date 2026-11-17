@@ -5,8 +5,13 @@
 #include "core/qtype.h"
 #include "ninfer/ops/linear.h"
 #include "ops/linear/gguf/gguf_linear.h"
+#include "ops/linear/nvfp4/nvfp4_volta_qpn_launch.h"
 
 #include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -51,6 +56,37 @@ void project_parts(const Tensor& x, const PartProjectionWeights& weights,
         return;
     }
     const std::int32_t columns = x.ne[1];
+    // NINFER_QPN_GROUPED: a layer's q/k/v/z shards share this activation, this k and (at decode
+    // widths) one narrow schedule, so they can cross as one launch instead of one each -- which is
+    // what the production fork does (n=4096 for its GDN layers). Each part keeps its own rows of its
+    // own destination, so every value is the value the per-part launch writes; the policy is the
+    // license to write straight into a row offset of a strided destination rather than through a
+    // workspace block and a copy.
+    if (weights.parts.size() >= 2 && weights.parts.size() <= 8 && x.dtype == DType::BF16 &&
+        x.data != nullptr && columns >= 1 && columns <= 8) {
+        std::array<Nvfp4QpnPart, 8> group{};
+        bool groupable = true;
+        for (std::size_t i = 0; i < weights.parts.size(); ++i) {
+            const ProjectionPart& part = weights.parts[i];
+            const Tensor& out          = *outputs[static_cast<std::size_t>(part.output)];
+            if (out.dtype != DType::BF16 || out.data == nullptr || out.ne[1] != columns ||
+                part.weight.qtype != QType::NVFP4 || part.row < 0 ||
+                out.ne[0] < part.row + part.weight.n) {
+                groupable = false;
+                break;
+            }
+            group[i].weight = &part.weight;
+            group[i].out =
+                static_cast<__nv_bfloat16*>(out.data) + static_cast<std::size_t>(part.row);
+            group[i].rows = out.ne[0];
+        }
+        if (groupable &&
+            nvfp4_volta_qpn_project_grouped(static_cast<const __nv_bfloat16*>(x.data),
+                                            group.data(), weights.parts.size(), x.ne[0], columns,
+                                            stream)) {
+            return;
+        }
+    }
     for (const auto& part : weights.parts) {
         Tensor& out = *outputs[static_cast<std::size_t>(part.output)];
         if (contiguous_rows(out, part)) {

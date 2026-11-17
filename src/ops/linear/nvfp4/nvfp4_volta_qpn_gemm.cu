@@ -1,10 +1,14 @@
 #include "core/device.h"
 #include "core/device_launch.h"
+#include "core/qtype.h"
 #include "ops/linear/nvfp4/nvfp4_qpn_push.h"
 #include "ops/linear/nvfp4/nvfp4_volta_qpn_launch.h"
 #include "ops/linear/nvfp4/nvfp4_volta_qpn_gemm.cuh"
 
 #include <cuda_bf16.h>
+
+#include <cstdlib>
+#include <cstring>
 
 namespace ninfer::ops::detail {
 
@@ -73,6 +77,59 @@ void nvfp4_volta_qpn_project_direct_fp32(const __nv_bfloat16* x, const Weight& w
     }
 }
 
+// NINFER_QPN_GROUPED: on by default, NINFER_QPN_GROUPED=0 restores one launch per shard.
+bool nvfp4_volta_qpn_grouped_enabled() {
+    const char* raw = std::getenv("NINFER_QPN_GROUPED");
+    return raw == nullptr || raw[0] == '\0' || std::strcmp(raw, "0") != 0;
+}
+
+// The narrow schedule's own gate, which is what lets one instantiation cover every part: the
+// launcher table sends `k == 5120 && n <= 1536` to <1, 16, 2> for a native weight.
+constexpr std::int32_t kNvfp4QpnGroupedWidth = 5120;
+constexpr std::int32_t kNvfp4QpnGroupedRows  = 1536;
+
+bool nvfp4_volta_qpn_grouped_supported(std::int32_t k, std::int32_t t, const Nvfp4QpnPart* parts,
+                                       std::size_t count) noexcept {
+    if (!nvfp4_volta_qpn_grouped_enabled() || parts == nullptr) { return false; }
+    if (count < 2 || count > 8) { return false; }
+    if (k != kNvfp4QpnGroupedWidth) { return false; }
+    // The k / t feasibility of the shared schedule, with a shape-free n.
+    if (!nvfp4_volta_qpn_supported(128, k, t)) { return false; }
+    for (std::size_t i = 0; i < count; ++i) {
+        const Weight& w = *parts[i].weight;
+        if (w.qtype != QType::NVFP4 || w.layout != QuantLayout::BlockScaleK16M128x4) { return false; }
+        if (w.k != k || w.n <= 0 || w.n > kNvfp4QpnGroupedRows) { return false; }
+        if (w.qdata == nullptr || w.scales == nullptr) { return false; }
+        if (!nvfp4_volta_qpn_supported(w.n, w.k, t)) { return false; }
+        if (parts[i].out == nullptr || parts[i].rows < w.n) { return false; }
+    }
+    return true;
+}
+
+bool nvfp4_volta_qpn_project_grouped(const __nv_bfloat16* x, const Nvfp4QpnPart* parts,
+                                     std::size_t count, std::int32_t k, std::int32_t t,
+                                     cudaStream_t stream) {
+    if (!nvfp4_volta_qpn_grouped_supported(k, t, parts, count)) { return false; }
+    Nvfp4QpnGroupList groups{};
+    groups.count     = static_cast<std::int32_t>(count);
+    std::int32_t first_block = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const Weight& w  = *parts[i].weight;
+        Nvfp4QpnGroup& g = groups.part[i];
+        g.codes          = static_cast<const std::uint8_t*>(w.qdata);
+        g.scales         = static_cast<const std::uint8_t*>(w.scales);
+        g.out            = parts[i].out;
+        g.n              = w.n;
+        g.rows           = parts[i].rows;
+        g.first_block    = first_block;
+        g.inverse_weight_divisor = 1.0F / w.weight_scale_divisor;
+        first_block += (w.n + S::kColsPerCta - 1) / S::kColsPerCta;
+    }
+    launch_nvfp4_qpn_grouped_schedule(groups, dim3(static_cast<unsigned>(first_block)), x, k, t,
+                                      stream);
+    return true;
+}
+
 void launch_nvfp4_volta_qpn(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
     const std::int32_t n                   = out.ne[0];
     const float inverse_weight_divisor = 1.0F / w.weight_scale_divisor;
@@ -87,6 +144,18 @@ void launch_nvfp4_volta_qpn_precast(const Tensor& x, const Weight& w, Tensor& ou
     launch_nvfp4_volta_qpn_with_precast_output(
         x, w, Nvfp4ContiguousOutput{static_cast<__nv_bfloat16*>(out.data), n}, n, workspace,
         stream);
+}
+
+#else // !NINFER_TIER_VOLTA
+
+bool nvfp4_volta_qpn_grouped_supported(std::int32_t, std::int32_t, const Nvfp4QpnPart*,
+                                       std::size_t) noexcept {
+    return false;
+}
+
+bool nvfp4_volta_qpn_project_grouped(const __nv_bfloat16*, const Nvfp4QpnPart*, std::size_t,
+                                     std::int32_t, std::int32_t, cudaStream_t) {
+    return false;
 }
 
 #endif // NINFER_TIER_VOLTA

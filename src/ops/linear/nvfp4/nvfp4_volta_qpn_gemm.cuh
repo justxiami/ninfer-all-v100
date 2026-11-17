@@ -134,6 +134,29 @@ __device__ __forceinline__ void nvfp4_stage_pairs(const half* seq, half2* out) {
 // invalidates a sweep: an over-tight target at large SPLITK forces spills that have nothing to do
 // with the SPLITK/NACC question being asked (measured 75-141 GB/s "SPLITK8" candidates before this
 // fix, against SPLITK4's 230 -- a regression from the register budget, not from the schedule).
+// NINFER_QPN_GROUPED: one launch over several projections that share their activation, their k and
+// their schedule, which is how the production fork covers a layer's q/k/v/z shards in one kernel.
+// The gain is not bytes -- it is the ~18.6 us per-launch floor of the narrow native main loop, which
+// a rank pays four times a layer when each shard launches on its own (the trace measures grid
+// 8/16/48 at 18.4/19.0/21.5 us for 0.74/1.47/4.42 MB). A CTA resolves which part it belongs to
+// from `first_block`, so the body below is the single-shape body unchanged.
+struct Nvfp4QpnGroup {
+    const std::uint8_t* codes;
+    const std::uint8_t* scales;
+    __nv_bfloat16* out;
+    std::int32_t n;           // output rows of this part
+    std::int32_t rows;        // its destination's leading dimension
+    std::int32_t first_block; // the first CTA of this part
+    float inverse_weight_divisor;
+};
+
+// At most four parts tile one layer's shards today; eight leaves room without spilling the kernel's
+// parameter space on sm_70 (8 x 40 B).
+struct Nvfp4QpnGroupList {
+    Nvfp4QpnGroup part[8];
+    std::int32_t count;
+};
+
 template <int kTiles, int SPLITK, int NACC, class OutputPolicy, class Activation>
 __global__ __launch_bounds__(
     SPLITK * 32, (kTiles == 1 ? 32 : kTiles == 2 ? 16 : 4) / SPLITK < 1
@@ -141,8 +164,28 @@ __global__ __launch_bounds__(
         : (kTiles == 1 ? 32 : kTiles == 2 ? 16 : 4) / SPLITK) void nvfp4_volta_qpn_gemm_kernel(
     const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
     const Activation* __restrict__ x, int n, int k, int t, float inverse_weight_divisor,
-    OutputPolicy output) {
+    OutputPolicy output, const Nvfp4QpnGroupList groups = Nvfp4QpnGroupList{}) {
     using S = Nvfp4VoltaQpnSchedule;
+
+    // Which of a grouped launch's parts this CTA writes, and where it starts among them. The
+    // single-shape launch passes an empty list and keeps blockIdx.x, so both paths run the same
+    // code from here on.
+    int part_block = static_cast<int>(blockIdx.x);
+    if (groups.count != 0) {
+        int part = 0;
+        while (part + 1 < groups.count && part_block >= groups.part[part + 1].first_block) {
+            ++part;
+        }
+        part_block -= groups.part[part].first_block;
+        codes                   = groups.part[part].codes;
+        scales                  = groups.part[part].scales;
+        n                       = groups.part[part].n;
+        inverse_weight_divisor  = groups.part[part].inverse_weight_divisor;
+        if constexpr (std::is_same_v<OutputPolicy, Nvfp4ContiguousOutput>) {
+            output.data = groups.part[part].out;
+            output.rows = groups.part[part].rows;
+        }
+    }
 
     __shared__ float cs[SPLITK][kTiles * S::kRowsPerTile * S::kColsPerCta];
 
@@ -151,7 +194,7 @@ __global__ __launch_bounds__(
     const int qp   = (lane >> 2) & 3;
     const int r    = (lane & 3) + ((lane & 16) != 0 ? 4 : 0);
 
-    const int col  = static_cast<int>(blockIdx.x) * S::kColsPerCta + qp * 8 + r;
+    const int col  = part_block * S::kColsPerCta + qp * 8 + r;
     const int good = col < n;
     const int use_col = good ? col : 0;
 
@@ -277,7 +320,7 @@ __global__ __launch_bounds__(
     for (int e = static_cast<int>(threadIdx.x); e < kOut; e += SPLITK * 32) {
         const int row  = e / S::kColsPerCta;
         const int cl   = e % S::kColsPerCta;
-        const int ocol = static_cast<int>(blockIdx.x) * S::kColsPerCta + cl;
+        const int ocol = part_block * S::kColsPerCta + cl;
         if (row < t && ocol < n) {
             float v = 0.0f;
 #pragma unroll
@@ -550,6 +593,18 @@ void launch_nvfp4_qpn_schedule(bool prepacked, dim3 grid, const std::uint8_t* co
     }
 }
 
+// NINFER_QPN_GROUPED: one grouped launch of the native main loop's narrow schedule. Every part is
+// the shape the table sends to <1, 16, 2>, so one instantiation covers them all and each part's
+// arithmetic is the single-shape arithmetic, bit for bit.
+template <class Activation>
+void launch_nvfp4_qpn_grouped_schedule(const Nvfp4QpnGroupList& groups, dim3 grid,
+                                       const Activation* x, int k, int t, cudaStream_t stream) {
+    const Nvfp4QpnGroup& first = groups.part[0];
+    nvfp4_volta_qpn_gemm_kernel<1, 16, 2><<<grid, 16 * 32, 0, stream>>>(
+        first.codes, first.scales, x, first.n, k, t, first.inverse_weight_divisor,
+        Nvfp4ContiguousOutput{first.out, first.rows}, groups);
+}
+
 template <class Activation, class OutputPolicy>
 void launch_nvfp4_volta_qpn_with_activation(const Tensor& x, const Weight& w,
                                             const Activation* xd, OutputPolicy output,
@@ -585,7 +640,14 @@ void launch_nvfp4_volta_qpn_with_activation(const Tensor& x, const Weight& w,
             if (k == 5120 && n <= 1536) {
                 launch_nvfp4_qpn_schedule<1, 16, 2>(prepacked, grid, codes, scales, xd, n, k, t,
                                                     inverse_weight_divisor, output, stream);
-            } else if ((n == 4352 && k == 5120) || (n == 5120 && (k == 1536 || k == 4352))) {
+            } else if (n == 5120 && k == 1536) {
+                // [2026-11-17] k=1536 has scale_tiles 24: SPLITK 16 gives stq=1, so fifteen warps
+                // take one chunk and the last takes nine (measured 12.3 us against a 4.9 us DRAM
+                // floor, 40%). Eight warps divide it exactly (stq=3, last also three), which makes
+                // the CTA's critical path three chunks instead of nine.
+                launch_nvfp4_qpn_schedule<1, 8, 1>(prepacked, grid, codes, scales, xd, n, k, t,
+                                                   inverse_weight_divisor, output, stream);
+            } else if ((n == 4352 && k == 5120) || (n == 5120 && k == 4352)) {
                 launch_nvfp4_qpn_schedule<1, 16, 1>(prepacked, grid, codes, scales, xd, n, k, t,
                                                     inverse_weight_divisor, output, stream);
             } else {
