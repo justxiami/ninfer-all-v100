@@ -58,6 +58,12 @@ struct Activation {
     const std::int8_t* codes      = nullptr;
     const float* code_scales      = nullptr;
     const std::int32_t* code_sums = nullptr;
+    // NINFER_QPN_WIDE_PRECAST: one non-saturating FP16 image of this call's activation, built for the
+    // QPN decode GEMM's fp16 arm (nvfp4_volta_qpn_launch.h). `data` above is the sm70 route's own
+    // saturating plane and is NOT interchangeable with it: only this one carries exactly the bytes
+    // the QPN kernel's bf16 arm would compute in-register. Null unless the switch is on and the call
+    // is one of the wide QPN shapes.
+    const __half* qpn_fp16 = nullptr;
 };
 
 // Workspace of prepare() for parents of at most `max_rows` rows.

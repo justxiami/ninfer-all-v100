@@ -77,6 +77,81 @@ void nvfp4_volta_qpn_project_direct_fp32(const __nv_bfloat16* x, const Weight& w
     }
 }
 
+// NINFER_QPN_WIDE_PRECAST: on only when the knob names 1. Off by default; the fallback is the bf16
+// arm, i.e. exactly the launch this engine ran before the switch existed.
+bool nvfp4_volta_qpn_wide_precast_enabled() {
+    // Read once: prepare() asks this on every wide projection, twice a layer.
+    static const bool enabled = [] {
+        const char* raw = std::getenv("NINFER_QPN_WIDE_PRECAST");
+        return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
+    }();
+    return enabled;
+}
+
+bool nvfp4_volta_qpn_wide_precast_applies(std::int32_t n, std::int32_t k,
+                                          std::int32_t t) noexcept {
+    // The port's own shape gate (nvfp4_volta_qpn_precast.h) behind its read-once switch, so the
+    // image is only ever built where the footprint query below also sees it -- the two must agree or
+    // the arena would be sized without the plane prepare() then allocates from it.
+    return nvfp4_volta_qpn_wide_precast_enabled() && nvfp4_volta_qpn_precast_enabled() &&
+           nvfp4_volta_qpn_precast_supported(n, k, t);
+}
+
+std::size_t nvfp4_volta_qpn_wide_precast_bytes(std::int32_t n, std::int32_t k,
+                                               std::int32_t max_tokens) noexcept {
+    if (!nvfp4_volta_qpn_wide_precast_enabled()) { return 0; }
+    return nvfp4_volta_qpn_precast_workspace_bytes(n, k, max_tokens);
+}
+
+void nvfp4_volta_qpn_wide_precast_cast(const __nv_bfloat16* x, half* out, std::int32_t elements,
+                                       cudaStream_t stream) {
+    if (elements <= 0) { return; }
+    nvfp4_volta_qpn_cast_activation_kernel<><<<(elements + 255) / 256, 256, 0, stream>>>(x, out,
+                                                                                         elements);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void nvfp4_volta_qpn_project_direct_fp16(const half* x, const Weight& w, __nv_bfloat16* out,
+                                         std::int32_t n, std::int32_t k, std::int32_t t,
+                                         bool accumulate, cudaStream_t stream) {
+    Tensor x_view(static_cast<void*>(const_cast<half*>(x)), DType::FP16, {k, t});
+    const float inverse = 1.0F / w.weight_scale_divisor;
+    if (accumulate) {
+        launch_nvfp4_volta_qpn_with_activation(x_view, w, x, Nvfp4AccumContiguousOutput{out, n}, n,
+                                               inverse, stream);
+    } else {
+        launch_nvfp4_volta_qpn_with_activation(x_view, w, x, Nvfp4ContiguousOutput{out, n}, n,
+                                               inverse, stream);
+    }
+}
+
+void nvfp4_volta_qpn_project_direct_fp32_fp16(const half* x, const Weight& w, float* out,
+                                              std::int32_t n, std::int32_t k, std::int32_t t,
+                                              bool accumulate, cudaStream_t stream,
+                                              const TensorParallelPushTargets* push) {
+    Tensor x_view(static_cast<void*>(const_cast<half*>(x)), DType::FP16, {k, t});
+    const float inverse = 1.0F / w.weight_scale_divisor;
+    if (accumulate) {
+        // An accumulated plane is the caller's running sum, not the exchange's partial: there is no
+        // value to publish, so a push target is refused rather than ignored (as the bf16 entry does).
+        if (push != nullptr && push->count != 0) {
+            throw std::invalid_argument(
+                "nvfp4 qpn: an accumulated FP32 output cannot be pushed to tensor-parallel words");
+        }
+        launch_nvfp4_volta_qpn_with_activation(x_view, w, x, Nvfp4Fp32AccumContiguousOutput{out, n},
+                                               n, inverse, stream);
+    } else if (push != nullptr && push->count > 0) {
+        Nvfp4Fp32PushOutput output{};
+        output.data = out;
+        output.rows = n;
+        output.push = *push;
+        launch_nvfp4_volta_qpn_with_activation(x_view, w, x, output, n, inverse, stream);
+    } else {
+        launch_nvfp4_volta_qpn_with_activation(x_view, w, x, Nvfp4Fp32ContiguousOutput{out, n}, n,
+                                               inverse, stream);
+    }
+}
+
 // NINFER_QPN_GROUPED: on by default, NINFER_QPN_GROUPED=0 restores one launch per shard.
 bool nvfp4_volta_qpn_grouped_enabled() {
     const char* raw = std::getenv("NINFER_QPN_GROUPED");
@@ -259,6 +334,24 @@ bool nvfp4_volta_qpn_grouped_supported(std::int32_t, std::int32_t, const Nvfp4Qp
                                        std::size_t) noexcept {
     return false;
 }
+
+bool nvfp4_volta_qpn_wide_precast_applies(std::int32_t, std::int32_t, std::int32_t) noexcept {
+    return false;
+}
+
+std::size_t nvfp4_volta_qpn_wide_precast_bytes(std::int32_t, std::int32_t,
+                                               std::int32_t) noexcept {
+    return 0;
+}
+
+void nvfp4_volta_qpn_wide_precast_cast(const __nv_bfloat16*, half*, std::int32_t, cudaStream_t) {}
+
+void nvfp4_volta_qpn_project_direct_fp16(const half*, const Weight&, __nv_bfloat16*, std::int32_t,
+                                         std::int32_t, std::int32_t, bool, cudaStream_t) {}
+
+void nvfp4_volta_qpn_project_direct_fp32_fp16(const half*, const Weight&, float*, std::int32_t,
+                                              std::int32_t, std::int32_t, bool, cudaStream_t,
+                                              const TensorParallelPushTargets*) {}
 
 bool nvfp4_volta_qpn_project_grouped(const __nv_bfloat16*, const Nvfp4QpnPart*, std::size_t,
                                      std::int32_t, std::int32_t, cudaStream_t, WorkspaceArena*) {

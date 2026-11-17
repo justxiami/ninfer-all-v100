@@ -67,6 +67,9 @@ std::size_t workspace_bytes(std::int32_t max_rows, std::int32_t k, std::int32_t 
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc_bytes(activation_bytes(k, pass_columns(tokens)));
     (void)layout.alloc_bytes(slab_bytes(max_rows, k, pass_columns(tokens)));
+    // NINFER_QPN_WIDE_PRECAST: prepare() also images this call for the QPN decode GEMM. Zero unless
+    // the switch is on and this geometry takes it, so every other caller is unchanged.
+    (void)layout.alloc_bytes(nvfp4_volta_qpn_wide_precast_bytes(max_rows, k, tokens));
     return layout.peak_bytes(1);
 }
 
@@ -91,6 +94,18 @@ Activation prepare(const Tensor& x, std::int32_t max_rows, WorkspaceArena& works
         out.data = f16;
     } else {
         out.pass = f16;
+    }
+    // NINFER_QPN_WIDE_PRECAST: a second, non-saturating image for the QPN decode GEMM's fp16 arm.
+    // `convert_activation` above saturates beyond FP16 (that plane belongs to the sm70 route, whose
+    // epilogue adds the saturation back); the QPN kernel has no such correction and computes the
+    // conversion itself with `__float2half`, so the image it needs is that same conversion, one cast
+    // per call instead of one per CTA per value.
+    if (nvfp4_volta_qpn_wide_precast_applies(max_rows, out.k, out.tokens)) {
+        auto* qpn = static_cast<__half*>(
+            workspace.alloc_bytes(nvfp4_volta_qpn_wide_precast_bytes(max_rows, out.k, out.tokens))
+                .data);
+        nvfp4_volta_qpn_wide_precast_cast(bf16, qpn, out.k * out.tokens, stream);
+        out.qpn_fp16 = qpn;
     }
     return out;
 }
@@ -372,8 +387,18 @@ void project_for(const Activation& x, const Weight& w, std::span<const Destinati
                 ::ninfer::tensor_parallel_partial_push(
                     only.fp32, static_cast<std::size_t>(w.n) * static_cast<std::size_t>(x.tokens),
                     push);
-            nvfp4_volta_qpn_project_direct_fp32(x.bf16, w, only.fp32, w.n, w.k, x.tokens,
-                                                only.accumulate, stream, pushed ? &push : nullptr);
+            if (x.qpn_fp16 != nullptr) {
+                nvfp4_volta_qpn_project_direct_fp32_fp16(
+                    x.qpn_fp16, w, only.fp32, w.n, w.k, x.tokens, only.accumulate, stream,
+                    pushed ? &push : nullptr);
+            } else {
+                nvfp4_volta_qpn_project_direct_fp32(x.bf16, w, only.fp32, w.n, w.k, x.tokens,
+                                                    only.accumulate, stream,
+                                                    pushed ? &push : nullptr);
+            }
+        } else if (x.qpn_fp16 != nullptr) {
+            nvfp4_volta_qpn_project_direct_fp16(x.qpn_fp16, w, only.data, w.n, w.k, x.tokens,
+                                                only.accumulate, stream);
         } else {
             nvfp4_volta_qpn_project_direct(x.bf16, w, only.data, w.n, w.k, x.tokens,
                                            only.accumulate, stream);

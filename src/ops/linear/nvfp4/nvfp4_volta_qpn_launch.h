@@ -11,6 +11,7 @@
 #include "core/weight.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -41,6 +42,32 @@ void nvfp4_volta_qpn_project_direct_fp32(const __nv_bfloat16* x, const Weight& w
                                          const TensorParallelPushTargets* push = nullptr);
 
 void launch_nvfp4_volta_qpn(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
+
+// NINFER_QPN_WIDE_PRECAST (default off): the wide decode projections -- down (n=5120, k=4352),
+// o_proj/out_proj (n=5120, k=1536 or 3072) -- read an FP16 activation image instead of converting
+// bf16 per CTA. These shapes contract the whole k in every CTA, so the conversion runs once per CTA
+// per activation value against one image per call; the port's own gate names exactly these widths
+// (nvfp4_volta_qpn_precast.h). The image is built with `__float2half_rn(__bfloat162float(v))`, the
+// same function the kernel's bf16 arm calls, so the values are the ones it would have computed.
+//
+// These two entries are the bf16 ones (`project_direct`, `project_direct_fp32`) over that image.
+void nvfp4_volta_qpn_project_direct_fp16(const half* x, const Weight& w, __nv_bfloat16* out,
+                                         std::int32_t n, std::int32_t k, std::int32_t t,
+                                         bool accumulate, cudaStream_t stream);
+void nvfp4_volta_qpn_project_direct_fp32_fp16(const half* x, const Weight& w, float* out,
+                                              std::int32_t n, std::int32_t k, std::int32_t t,
+                                              bool accumulate, cudaStream_t stream,
+                                              const TensorParallelPushTargets* push = nullptr);
+
+// Whether the switch is on and this geometry is one the image is built for; and the image's bytes
+// for a call of at most `max_tokens` columns (0 when it never applies).
+[[nodiscard]] bool nvfp4_volta_qpn_wide_precast_applies(std::int32_t n, std::int32_t k,
+                                                        std::int32_t t) noexcept;
+[[nodiscard]] std::size_t nvfp4_volta_qpn_wide_precast_bytes(std::int32_t n, std::int32_t k,
+                                                             std::int32_t max_tokens) noexcept;
+// Fills `out` with `elements` converted values (row-major, the activation's own order).
+void nvfp4_volta_qpn_wide_precast_cast(const __nv_bfloat16* x, half* out, std::int32_t elements,
+                                       cudaStream_t stream);
 
 // NINFER_QPN_GROUPED: one decode-width launch over several projections that share their activation,
 // their k and their narrow schedule, in place of one launch per shard. The production fork covers a
