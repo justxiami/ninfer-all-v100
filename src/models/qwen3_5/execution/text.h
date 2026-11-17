@@ -471,9 +471,11 @@ private:
     // there across the link, as the push exchange publishes, and rank 0 reads its own memory
     // instead of the head link's host staging. The buffer belongs to this context and is allocated
     // on rank 0's device the first time it is needed.
+    // `on_rank0` places the buffer in rank 0's device memory (the store arm fills it from the
+    // rank over the link); otherwise it stays in the rank's own memory.
     Tensor peer_head_shard(std::size_t rank, std::uint32_t slot, std::size_t slots,
                            std::int32_t rows, std::int32_t columns, DType dtype,
-                           std::size_t reserve);
+                           std::size_t reserve, bool on_rank0);
     void release_peer_head_shards() noexcept;
 
     struct MultimodalPrefill {

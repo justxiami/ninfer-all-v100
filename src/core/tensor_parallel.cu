@@ -449,6 +449,20 @@ __global__ void tensor_parallel_push_ar_kernel(void* __restrict__ out, const flo
     }
 }
 
+// NINFER_TP_PEER_HEAD: `words` 16-byte packs of this rank's memory into another's, with the same
+// volatile vector store the push exchange publishes its packs with. A volatile store goes past the
+// L1 that a peer mapping would otherwise cache, which is what makes a second exchange of the same
+// slot read the new rows rather than the ones before it.
+__global__ void tensor_parallel_peer_store_kernel(unsigned char* __restrict__ destination,
+                                                  const unsigned char* __restrict__ source,
+                                                  std::int64_t words) {
+    const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+    for (std::int64_t w = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         w < words; w += stride) {
+        store_volatile16(destination + 16 * w, *reinterpret_cast<const uint4*>(source + 16 * w));
+    }
+}
+
 // One rank's words exchange: stores its words into every row of `targets` (its own host row, or
 // its row in every other rank's memory), then reads rank r's words from `sources[r]`.
 template <TensorParallelSum Sum>
@@ -1288,6 +1302,20 @@ constexpr TensorParallelForm kForms[] = {TensorParallelForm::Words, TensorParall
                                          TensorParallelForm::ScatterFlags};
 
 } // namespace
+
+bool tensor_parallel_peer_store(void* destination, const void* source, std::size_t bytes,
+                                cudaStream_t stream) {
+    if (bytes == 0) { return true; }
+    if (destination == nullptr || source == nullptr || bytes % 16 != 0) { return false; }
+    constexpr int kBlock            = 256;
+    constexpr std::int64_t kBlocks  = 1024;
+    const std::int64_t words        = static_cast<std::int64_t>(bytes) / 16;
+    const std::int64_t blocks       = std::min<std::int64_t>((words + kBlock - 1) / kBlock, kBlocks);
+    tensor_parallel_peer_store_kernel<<<static_cast<unsigned>(blocks), kBlock, 0, stream>>>(
+        static_cast<unsigned char*>(destination), static_cast<const unsigned char*>(source), words);
+    check(cudaGetLastError(), "peer store launch");
+    return true;
+}
 
 const char* tensor_parallel_transport_name(TensorParallelTransport transport) noexcept {
     switch (transport) {

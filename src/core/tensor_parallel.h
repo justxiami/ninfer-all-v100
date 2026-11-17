@@ -549,6 +549,15 @@ private:
 // Each rank's free device memory now, shared evenly by the ranks one card holds.
 [[nodiscard]] std::vector<std::uint64_t> rank_free_bytes(const DeviceContext& context);
 
+// NINFER_TP_PEER_HEAD, the store arm: copies `bytes` of `source`, a rank's own memory, into
+// `destination`, which may be another rank's, with the volatile 16-byte stores the push exchange
+// publishes with -- a kernel, so a captured graph can hold it, where cudaMemcpyPeerAsync cannot be
+// captured and a projection's ordinary epilogue stores to a mapped peer address are not proven.
+// False, copying nothing, when `bytes` is not a whole number of 16-byte packs: the caller then
+// keeps whatever path it used before.
+[[nodiscard]] bool tensor_parallel_peer_store(void* destination, const void* source,
+                                             std::size_t bytes, cudaStream_t stream);
+
 // "host", "peer-read", "peer-write" (Auto: "auto"); "words", "whole", "scatter", "scatter-flags".
 [[nodiscard]] const char* tensor_parallel_transport_name(TensorParallelTransport transport) noexcept;
 [[nodiscard]] const char* tensor_parallel_form_name(TensorParallelForm form) noexcept;
