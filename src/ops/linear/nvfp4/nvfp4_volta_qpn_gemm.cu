@@ -9,7 +9,6 @@
 
 #include <cstdlib>
 #include <cstring>
-#include <optional>
 
 namespace ninfer::ops::detail {
 
@@ -89,38 +88,6 @@ bool nvfp4_volta_qpn_grouped_enabled() {
 constexpr std::int32_t kNvfp4QpnGroupedWidth = 5120;
 constexpr std::int32_t kNvfp4QpnGroupedRows  = 1536;
 
-// The one weight order a group's parts share. One launch runs one main loop, so a packed part and a
-// native part cannot cross together -- a mixed group keeps the per-part launches, and each part then
-// reads its own order. NINFER_QPN_PREPACK_INPUTS packs the input projection's four pieces
-// (parameters.cpp), which is what makes the narrow group a candidate for the packed main loop.
-enum class Nvfp4QpnGroupOrder { Native, Prepacked };
-
-// The group's order when every part agrees, and nullopt when they do not (or a part is neither
-// order). Kept separate so the caller's build of the parameter table can rely on it too.
-namespace {
-std::optional<Nvfp4QpnGroupOrder> nvfp4_volta_qpn_group_order(const Nvfp4QpnPart* parts,
-                                                              std::size_t count) noexcept {
-    std::optional<Nvfp4QpnGroupOrder> order;
-    for (std::size_t i = 0; i < count; ++i) {
-        const Weight& w = *parts[i].weight;
-        std::optional<Nvfp4QpnGroupOrder> part_order;
-        if (w.layout == QuantLayout::BlockScaleK16M128x4) {
-            part_order = Nvfp4QpnGroupOrder::Native;
-        } else if (w.layout == QuantLayout::VoltaQpnPrepacked) {
-            part_order = Nvfp4QpnGroupOrder::Prepacked;
-        } else {
-            return std::nullopt;
-        }
-        if (!order.has_value()) {
-            order = part_order;
-        } else if (*order != *part_order) {
-            return std::nullopt;
-        }
-    }
-    return order;
-}
-} // namespace
-
 bool nvfp4_volta_qpn_grouped_supported(std::int32_t k, std::int32_t t, const Nvfp4QpnPart* parts,
                                        std::size_t count) noexcept {
     if (!nvfp4_volta_qpn_grouped_enabled() || parts == nullptr) { return false; }
@@ -128,24 +95,12 @@ bool nvfp4_volta_qpn_grouped_supported(std::int32_t k, std::int32_t t, const Nvf
     if (k != kNvfp4QpnGroupedWidth) { return false; }
     // The k / t feasibility of the shared schedule, with a shape-free n.
     if (!nvfp4_volta_qpn_supported(128, k, t)) { return false; }
-    const auto order = nvfp4_volta_qpn_group_order(parts, count);
-    if (!order.has_value()) { return false; }
-    // A packed group runs one instantiation for all parts, so every part must land on the same
-    // launcher-table family; the native narrow group has one family by construction.
-    const int family = *order == Nvfp4QpnGroupOrder::Prepacked
-                           ? nvfp4_qpn_grouped_prepacked_family(parts[0].weight->n, k)
-                           : 2;
-    if (family == 0) { return false; }
     for (std::size_t i = 0; i < count; ++i) {
         const Weight& w = *parts[i].weight;
-        if (w.qtype != QType::NVFP4) { return false; }
+        if (w.qtype != QType::NVFP4 || w.layout != QuantLayout::BlockScaleK16M128x4) { return false; }
         if (w.k != k || w.n <= 0 || w.n > kNvfp4QpnGroupedRows) { return false; }
         if (w.qdata == nullptr || w.scales == nullptr) { return false; }
         if (!nvfp4_volta_qpn_supported(w.n, w.k, t)) { return false; }
-        if (*order == Nvfp4QpnGroupOrder::Prepacked &&
-            nvfp4_qpn_grouped_prepacked_family(w.n, k) != family) {
-            return false;
-        }
         if (parts[i].out == nullptr || parts[i].rows < w.n) { return false; }
     }
     return true;
@@ -155,8 +110,6 @@ bool nvfp4_volta_qpn_project_grouped(const __nv_bfloat16* x, const Nvfp4QpnPart*
                                      std::size_t count, std::int32_t k, std::int32_t t,
                                      cudaStream_t stream) {
     if (!nvfp4_volta_qpn_grouped_supported(k, t, parts, count)) { return false; }
-    const auto order = nvfp4_volta_qpn_group_order(parts, count);
-    if (!order.has_value()) { return false; }
     Nvfp4QpnGroupList groups{};
     groups.count     = static_cast<std::int32_t>(count);
     std::int32_t first_block = 0;
@@ -171,13 +124,6 @@ bool nvfp4_volta_qpn_project_grouped(const __nv_bfloat16* x, const Nvfp4QpnPart*
         g.first_block    = first_block;
         g.inverse_weight_divisor = 1.0F / w.weight_scale_divisor;
         first_block += (w.n + S::kColsPerCta - 1) / S::kColsPerCta;
-    }
-    if (*order == Nvfp4QpnGroupOrder::Prepacked) {
-        // The same per-part map through the packed main loop: each part's single-shape instantiation
-        // is the one the packed table names for its geometry, so the values do not move.
-        launch_nvfp4_qpn_grouped_prepacked_schedule(
-            groups, x, k, t, Nvfp4ContiguousOutput{nullptr, 0}, stream);
-        return true;
     }
     launch_nvfp4_qpn_grouped_schedule(groups, dim3(static_cast<unsigned>(first_block)), x, k, t,
                                       stream);

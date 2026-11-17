@@ -49,20 +49,12 @@ bool qpn_prepack_enabled() {
 std::mutex qpn_prepack_mutex;
 std::set<std::pair<const void*, const void*>> qpn_prepacked;
 
-// NINFER_Q8_PREPACK permutes a Q8 (signed int8, one FP16 scale per 32 k) weight into the Volta QPN
-// decode GEMM's lane order at load -- the Q8 sibling of NINFER_QPN_PREPACK above, kept on its own
-// switch so the two formats can be attributed separately (ops/linear/q8/q8_prepack_sm70.h carries
-// the measurement: 681 -> 474.6 us on the 27B vocabulary shard, the fork's own number). Off by
-// default: the permuted order is unreadable by every row-split route, and only the prepacked kernel
-// q8_dispatch.cpp selects for `layout == VoltaQpnPrepacked` reads it.
-//
 // Only a weight that *is* its device object (`is_complete_weight`) is eligible: a view into a
 // parent that other parameters also read would permute bytes those readers address natively. The
 // loader only calls this for the plain Linear weights it builds -- the attention/GDN output
 // projections, the FFN down projection and the heads -- which the sm70 route serves through the
-// QPN kernel at every width once packed -- and, under NINFER_QPN_PREPACK_INPUTS, for the four
-// pieces of a rank's attention/GDN input projection (see below). SwiGLU parents (gate/up) are never
-// packed here: the pair route reads the native order and would be served permuted bytes.
+// QPN kernel at every width once packed. SwiGLU parents (gate/up) are never packed here: the pair
+// route reads the native order and would be served permuted bytes.
 void prepack_qpn_weight_object(Weight& weight) {
     if (!ops::detail::nvfp4_prepack_qpn_supported(weight)) { return; }
     const std::pair<const void*, const void*> key{weight.qdata, weight.scales};
@@ -85,6 +77,13 @@ void prepack_qpn_weight_object(Weight& weight) {
     std::lock_guard<std::mutex> lock(qpn_prepack_mutex);
     qpn_prepacked.insert(key);
 }
+
+// NINFER_Q8_PREPACK permutes a Q8 (signed int8, one FP16 scale per 32 k) weight into the Volta QPN
+// decode GEMM's lane order at load -- the Q8 sibling of NINFER_QPN_PREPACK above, kept on its own
+// switch so the two formats can be attributed separately (ops/linear/q8/q8_prepack_sm70.h carries
+// the measurement: 681 -> 474.6 us on the 27B vocabulary shard, the fork's own number). Off by
+// default: the permuted order is unreadable by every row-split route, and only the prepacked kernel
+// q8_dispatch.cpp selects for `layout == VoltaQpnPrepacked` reads it.
 
 // `head` (default) covers the vocabulary shard alone, which is the fork's proven scope; `mtp` also
 // covers the MTP module's plain projections. The prepacked launcher tiles the token axis, so the
@@ -115,8 +114,7 @@ bool prepackable_region(const WeightView& view) {
 // projections, the FFN down projection, the MTP module's projections and the heads -- which the
 // sm70/Q8 routes serve as single-destination projections at every width once packed. SwiGLU parents
 // (gate/up) and the fused multi-destination input projections are never packed here: their routes
-// read the native order and would be served permuted bytes (the input projections have their own
-// all-or-none hook below). The Q8 scope switch keeps its default to the vocabulary shard, the one
+// read the native order and would be served permuted bytes. The Q8 scope switch keeps its default to the vocabulary shard, the one
 // shape whose every consumer is the prepacked kernel.
 void prepack_qpn_weight(Weight& weight, const WeightView& view) {
     if (qpn_prepack_enabled() && is_complete_weight(view) &&
@@ -152,42 +150,6 @@ void prepack_qpn_weight(Weight& weight, const WeightView& view) {
     std::lock_guard<std::mutex> lock(qpn_prepack_mutex);
     qpn_prepacked.insert(key);
     std::fprintf(stderr, "[q8prepack] applied n=%d k=%d\n", weight.n, weight.k);
-}
-
-// NINFER_QPN_PREPACK_INPUTS=1: the four pieces of a tensor-parallel rank's attention or GDN input
-// projection take the same load-time permute. Measured at nsys: the grouped launch over those four
-// pieces runs the native main loop at 273 GB/s against 518 GB/s for the fork's packed one on the
-// same n=4096/k=5120 (the packed order reads 256 contiguous bytes per group per lane instead of a
-// 2560-byte row stride, and needs no activation PRMTs), so the layout -- not the grid -- is the gap.
-//
-// Why a part is eligible even though it is one of several pieces of a projection: `native_weight`
-// already refuses a partial NVFP4 view (weight_view.cpp's is_complete_weight gate), so each piece is
-// a complete device object of its own -- its qdata/scales start at its own plane, not at an offset
-// into a shared one, and thus its packed planes still start at row 0 of a 128-row tile. Nothing here
-// has to renormalise a row offset, and no other consumer reads these bytes.
-//
-// All or none: one launch runs one main loop, so a group that mixed a packed piece with a native one
-// could not take the grouped entry at all (nvfp4_volta_qpn_project_grouped) -- packing half of them
-// would lose the launch without buying the packed main loop.
-bool qpn_prepack_inputs_enabled() {
-    static const bool enabled = [] {
-        const char* raw = std::getenv("NINFER_QPN_PREPACK_INPUTS");
-        return raw != nullptr && raw[0] != '\0' && std::strtol(raw, nullptr, 10) != 0;
-    }();
-    return enabled;
-}
-
-void prepack_qpn_input_projection(ops::ProjectionWeights& projection) {
-    if (!qpn_prepack_inputs_enabled()) { return; }
-    auto* parts = std::get_if<ops::PartProjectionWeights>(&projection);
-    if (parts == nullptr || parts->parts.empty()) { return; }
-    // The int8 family reads the checkpoint-native order (its prefill route especially), so a packed
-    // piece would be served permuted bytes there; that policy keeps the native plane.
-    if (parts->policy == ops::LinearPolicy::AllowNvfp4Int8) { return; }
-    for (const auto& part : parts->parts) {
-        if (!ops::detail::nvfp4_prepack_qpn_supported(part.weight)) { return; }
-    }
-    for (auto& part : parts->parts) { prepack_qpn_weight_object(part.weight); }
 }
 
 class Prepare {
@@ -607,7 +569,6 @@ public:
                                7168, 5120);
             integer_route_pair(attention_projection, QType::T2_G128_FP16, 7168, QType::T2_G128_FP16,
                                7168, 5120);
-            prepack_qpn_input_projection(attention_projection);
             out.mixer = AttentionParameters{std::move(attention_projection), tensor(a->query_norm),
                                             tensor(a->key_norm), std::move(attention_output)};
             out.projection_prefetch =
@@ -629,7 +590,6 @@ public:
                                5120);
             integer_route_pair(gdn_projection, QType::T2_G128_FP16, 4096, QType::T2_G128_FP16,
                                12288, 5120);
-            prepack_qpn_input_projection(gdn_projection);
             out.mixer = GdnParameters{
                 std::move(gdn_projection),
                 ops::prepare_gdn_gating_proj_weights(model_.input(g.a_projection),
