@@ -661,15 +661,25 @@ void launch_nvfp4_qpn_grouped_schedule(const Nvfp4QpnGroupList& groups, dim3 gri
 // the narrow <1, 16, 2> -- so a grouped launch always runs exactly the instantiation each part's own
 // launch would have, and every part's arithmetic stays the single-shape arithmetic bit for bit.
 // `nvfp4_qpn_grouped_prepacked_shape` is the gate the caller's predicate must consult.
-[[nodiscard]] inline bool nvfp4_qpn_grouped_prepacked_shape(int n, int k) noexcept {
+// Which grouped prepacked instantiation a part's own single-shape launch would take: 1 for the
+// <1, 16, 1> entry that streams its weights and unrolls the group loop 4x, 2 for the narrow
+// <1, 16, 2> one, 0 for a geometry this entry does not mirror. Every part of a grouped launch must
+// answer the same non-zero value, because one launch runs one instantiation -- and only then is
+// each part's arithmetic its single-shape arithmetic.
+[[nodiscard]] inline int nvfp4_qpn_grouped_prepacked_family(int n, int k) noexcept {
     // The streaming split below is the read-once knob, so a run that turns it off keeps the
-    // per-parent launches instead of mixing two instantiations in one A/B.
-    if (!qpn_streaming_enabled()) { return false; }
+    // per-part launches instead of mixing two instantiations in one A/B.
+    if (!qpn_streaming_enabled()) { return 0; }
     // NINFER_QPN_SHORT_K moves the k=1536 shape to its own instantiation; the grouped launch does
     // not mirror that table entry, so it declines rather than mix two reduction trees.
-    if (k == 1536 && qpn_short_k_enabled()) { return false; }
-    return (n == 4352 && k == 5120) || (n == 5120 && (k == 1536 || k == 4352)) ||
-           (k == 5120 && n <= 1536);
+    if (k == 1536 && qpn_short_k_enabled()) { return 0; }
+    if ((n == 4352 && k == 5120) || (n == 5120 && (k == 1536 || k == 4352))) { return 1; }
+    if (k == 5120 && n <= 1536) { return 2; }
+    return 0;
+}
+
+[[nodiscard]] inline bool nvfp4_qpn_grouped_prepacked_shape(int n, int k) noexcept {
+    return nvfp4_qpn_grouped_prepacked_family(n, k) != 0;
 }
 
 template <class Activation, class OutputPolicy>
@@ -685,9 +695,9 @@ void launch_nvfp4_qpn_grouped_prepacked_schedule(const Nvfp4QpnGroupList& part_l
     }
     const dim3 grid(blocks);
     const int n = first.n;
-    if ((n == 4352 && k == 5120) || (n == 5120 && (k == 1536 || k == 4352))) {
+    if (nvfp4_qpn_grouped_prepacked_family(n, k) == 1) {
         // The packed table's <1, 16, 1> entry: both of these shapes stream their weights and unroll
-        // the group loop 4x, which is the instantiation the per-parent launches take.
+        // the group loop 4x, which is the instantiation the per-part launches take.
         nvfp4_volta_qpn_prepacked_kernel<1, 16, 1, OutputPolicy, Activation, false, false, true, 4>
             <<<grid, 16 * 32, 0, stream>>>(first.codes, first.scales, x, n, k, t,
                                            first.inverse_weight_divisor, output, part_list);
