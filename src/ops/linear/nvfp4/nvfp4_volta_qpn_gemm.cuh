@@ -387,7 +387,14 @@ void nvfp4_volta_qpn_prepacked_kernel(const std::uint8_t* __restrict__ codes,
                                       // caller takes). Same map as the native kernel's: a CTA
                                       // resolves its part from `first_block` and the body below is
                                       // the single-shape body with that part's planes.
-                                      const Nvfp4QpnGroupList part_list = Nvfp4QpnGroupList{}) {
+                                      const Nvfp4QpnGroupList part_list = Nvfp4QpnGroupList{},
+                                      // PairedProjection reads one 32-column tile per parent. In this
+                                      // tree the two parents are two independent planes (the fork's
+                                      // are one joined one), so a second pair of base pointers is
+                                      // what the upper warp group reads; null keeps the joined
+                                      // addressing this arm was first written for.
+                                      const std::uint8_t* paired_codes = nullptr,
+                                      const std::uint8_t* paired_scales = nullptr) {
     using S = Nvfp4VoltaQpnSchedule;
     constexpr int kProjectionGroups = PairedProjection ? 2 : 1;
     __shared__ float cs[SPLITK * kProjectionGroups][kTiles * S::kRowsPerTile * S::kColsPerCta];
@@ -419,9 +426,12 @@ void nvfp4_volta_qpn_prepacked_kernel(const std::uint8_t* __restrict__ codes,
     const int quotient = groups / SPLITK;
     const int g0       = k_warp * quotient;
     const int gend     = k_warp == SPLITK - 1 ? groups : g0 + quotient;
-    const std::int64_t tile_base =
-        static_cast<std::int64_t>(part_block + static_cast<std::int64_t>(projection) * (n / 32)) *
-            groups * 32 + lane;
+    const bool split_planes = PairedProjection && projection != 0 && paired_codes != nullptr;
+    const std::uint8_t* warp_codes  = split_planes ? paired_codes : codes;
+    const std::uint8_t* warp_scales = split_planes ? paired_scales : scales;
+    const std::int64_t tile_block =
+        part_block + (split_planes ? 0 : static_cast<std::int64_t>(projection) * (n / 32));
+    const std::int64_t tile_base = tile_block * groups * 32 + lane;
     const half2 rebias   = __float2half2_rn(16384.0f);
     const half2 divisor2 = __float2half2_rn(inverse_weight_divisor * 256.0f);
 
@@ -438,10 +448,10 @@ void nvfp4_volta_qpn_prepacked_kernel(const std::uint8_t* __restrict__ codes,
 #pragma unroll GroupUnroll
     for (int group = g0; group < gend; ++group) {
         const std::int64_t packed_index = tile_base + static_cast<std::int64_t>(group) * 32;
-        const auto* code_pointer = reinterpret_cast<const uint2*>(codes + packed_index * 8);
+        const auto* code_pointer = reinterpret_cast<const uint2*>(warp_codes + packed_index * 8);
         const uint2 q2 = Streaming ? __ldcs(code_pointer) : __ldg(code_pointer);
         const std::uint8_t scale_byte =
-            Streaming ? __ldcs(scales + packed_index) : scales[packed_index];
+            Streaming ? __ldcs(warp_scales + packed_index) : warp_scales[packed_index];
         const half2 sc2 = __hmul2(nvfp4_decode_e4m3_scale(scale_byte), divisor2);
         half2 b[8];
         nvfp4_decode_e2m1_quad(q2.x, rebias, *reinterpret_cast<half2(*)[4]>(&b[0]));

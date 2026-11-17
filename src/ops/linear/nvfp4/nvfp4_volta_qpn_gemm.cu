@@ -381,4 +381,77 @@ bool nvfp4_volta_qpn_project_fp32_pair(const __nv_bfloat16*, const Weight&, floa
 
 #endif // NINFER_TIER_VOLTA
 
+// NINFER_QPN_GATEUP_PAIRED: gate and up as one PairedProjection launch. Each parent keeps its own
+// SPLITK warp groups, its own FP32 K reduction and its own register schedule, so the epilogue is the
+// only place they meet: silu(gate) * up in FP32, one BF16 round -- the same arithmetic
+// silu_and_mul_fp32_kernel performs on the split path's two planes.
+//
+// Why it is worth a launch: the split form runs two n=4352 launches of 272 CTAs, which is 1.7 waves
+// on 160 resident CTAs; pairing them halves the CTA count to 136 -- one wave -- and removes the
+// separate silu pass. The reduction tree is *not* the same as the split form's, though: each parent
+// now splits k across 8 warps instead of 16, so the split path and this one are not interchangeable
+// bit for bit. That is why it is a knob and not a default.
+bool nvfp4_volta_qpn_gateup_paired_enabled() {
+    static const bool enabled = [] {
+        const char* raw = std::getenv("NINFER_QPN_GATEUP_PAIRED");
+        return raw != nullptr && raw[0] != '0';
+    }();
+    return enabled;
+}
+
+bool nvfp4_volta_qpn_gateup_paired_applies(const Weight& gate, const Weight& up, std::int32_t t) {
+    if (!nvfp4_volta_qpn_gateup_paired_enabled()) { return false; }
+    if (gate.layout != QuantLayout::VoltaQpnPrepacked ||
+        up.layout != QuantLayout::VoltaQpnPrepacked) {
+        return false;
+    }
+    if (gate.qdata == nullptr || gate.scales == nullptr || up.qdata == nullptr ||
+        up.scales == nullptr) {
+        return false;
+    }
+    // The shapes this route was measured on, and the decode widths it is meant for.
+    if (gate.n != 4352 || gate.k != 5120 || up.n != gate.n || up.k != gate.k) { return false; }
+    if (t < 4 || t > 6) { return false; }
+    if (gate.weight_divisors != nullptr || up.weight_divisors != nullptr) { return false; }
+    // One divisor reaches both warp groups, so the two planes must agree on it.
+    if (!(gate.weight_scale_divisor > 0.0F) ||
+        gate.weight_scale_divisor != up.weight_scale_divisor) {
+        return false;
+    }
+    return true;
+}
+
+void nvfp4_volta_qpn_project_prepacked_paired(const __nv_bfloat16* x, const Weight& gate,
+                                              const Weight& up, __nv_bfloat16* out, std::int32_t t,
+                                              cudaStream_t stream) {
+    if (x == nullptr || out == nullptr || !nvfp4_volta_qpn_gateup_paired_applies(gate, up, t)) {
+        throw std::invalid_argument("qpn gate/up paired: call does not take this route");
+    }
+    constexpr int kSplitK  = 8;
+    constexpr int kThreads = kSplitK * 32 * 2;
+    const std::int32_t n   = gate.n;
+    const std::int32_t k   = gate.k;
+    // One line, once: without it a zero A/B cannot tell "the arm never ran" from "it ran and did not
+    // pay", which this round has already cost twice.
+    static bool announced = false;
+    if (!announced) {
+        announced = true;
+        std::fprintf(stderr,
+                     "[qpn-gateup] gate/up paired into one launch (n=%d k=%d t=%d grid=%d block=%d)\n",
+                     static_cast<int>(n), static_cast<int>(k), static_cast<int>(t),
+                     static_cast<int>(n / 32), kThreads);
+    }
+    const auto* gate_codes = static_cast<const std::uint8_t*>(gate.qdata);
+    const auto* gate_scales = static_cast<const std::uint8_t*>(gate.scales);
+    const auto* up_codes    = static_cast<const std::uint8_t*>(up.qdata);
+    const auto* up_scales   = static_cast<const std::uint8_t*>(up.scales);
+    nvfp4_volta_qpn_prepacked_kernel<1, kSplitK, 2, Nvfp4PairedSwiGluOutput, __nv_bfloat16,
+                                     /*PairedProjection=*/true>
+        <<<n / 32, kThreads, 0, stream>>>(gate_codes, gate_scales, x, n, k, t,
+                                         1.0F / gate.weight_scale_divisor,
+                                         Nvfp4PairedSwiGluOutput{out, n}, Nvfp4QpnGroupList{},
+                                         up_codes, up_scales);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace ninfer::ops::detail

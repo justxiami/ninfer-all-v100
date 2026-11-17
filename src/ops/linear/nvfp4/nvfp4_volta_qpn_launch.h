@@ -43,6 +43,17 @@ void nvfp4_volta_qpn_project_direct_fp32(const __nv_bfloat16* x, const Weight& w
 
 void launch_nvfp4_volta_qpn(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
 
+// NINFER_QPN_GATEUP_PAIRED: gate and up through one PairedProjection launch (two SPLITK warp
+// groups per CTA, one wave instead of 1.7), with SwiGLU in the epilogue. Its per-parent reduction
+// tree splits k across 8 warps rather than the split path's 16, so the two routes are not
+// interchangeable bit for bit -- this is a deliberate numerical exception, default off.
+[[nodiscard]] bool nvfp4_volta_qpn_gateup_paired_enabled();
+[[nodiscard]] bool nvfp4_volta_qpn_gateup_paired_applies(const Weight& gate, const Weight& up,
+                                                         std::int32_t t);
+void nvfp4_volta_qpn_project_prepacked_paired(const __nv_bfloat16* x, const Weight& gate,
+                                              const Weight& up, __nv_bfloat16* out, std::int32_t t,
+                                              cudaStream_t stream);
+
 // NINFER_QPN_WIDE_PRECAST (default off): the wide decode projections -- down (n=5120, k=4352),
 // o_proj/out_proj (n=5120, k=1536 or 3072) -- read an FP16 activation image instead of converting
 // bf16 per CTA. These shapes contract the whole k in every CTA, so the conversion runs once per CTA

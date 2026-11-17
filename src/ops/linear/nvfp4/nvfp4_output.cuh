@@ -9,6 +9,20 @@
 
 namespace ninfer::ops::detail {
 
+// PairedProjection's epilogue: both parents' FP32 accumulators reach one store, so SwiGLU happens
+// in FP32 with a single BF16 round -- the arithmetic of ops/kernel/silu_and_mul.cuh's
+// silu_and_mul_fp32_kernel, with the gate plane read folded into the store.
+struct Nvfp4PairedSwiGluOutput {
+    __nv_bfloat16* out;
+    std::int32_t rows;
+
+    __device__ __forceinline__ void store(std::int32_t parent_row, std::int32_t token, float gate,
+                                          float up) const {
+        out[static_cast<std::int64_t>(token) * rows + parent_row] =
+            __float2bfloat16_rn(silu(gate) * up);
+    }
+};
+
 // apply_scaled follows the contract in ops/linear/common/epilogue.cuh.
 struct Nvfp4IdentityEpilogue {
     __device__ __forceinline__ float apply(std::int32_t, std::int32_t, float value) const {

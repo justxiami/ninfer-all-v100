@@ -327,6 +327,28 @@ bool qpn_push_knob_on() {
 } // namespace
 #endif // NINFER_TIER_VOLTA
 
+// NINFER_QPN_GATEUP_PAIRED: both parents carry the loader's QPN prepack, so the pair route is the
+// prepacked QPN kernel's PairedProjection arm rather than the native pair below. Outside that shape
+// or with the knob off, nothing here matches and the caller keeps its existing route.
+bool pair_prepacked_paired_supported(const Tensor& x, const Weight& gate_weight,
+                                     const Weight& up_weight, const Tensor& out,
+                                     LinearPolicy policy) {
+    if (policy == LinearPolicy::AllowNvfp4Int8) { return false; }
+    if (x.dtype != DType::BF16 || out.dtype != DType::BF16) { return false; }
+    if (!x.is_contiguous() || !out.is_contiguous() || x.ne[2] != 1 || x.ne[3] != 1 ||
+        out.ne[2] != 1 || out.ne[3] != 1) {
+        return false;
+    }
+    const std::int32_t n = gate_weight.n;
+    const std::int32_t k = gate_weight.k;
+    const std::int32_t t = x.ne[1];
+    if (up_weight.n != n || up_weight.k != k || x.ne[0] != k || out.ne[0] != n ||
+        out.ne[1] != t) {
+        return false;
+    }
+    return nvfp4_volta_qpn_gateup_paired_applies(gate_weight, up_weight, t);
+}
+
 bool nvfp4_linear_swiglu_pair_qpn_supported(const Tensor& x, const Weight& gate_weight,
                                             const Weight& up_weight, const Tensor& out,
                                             LinearPolicy policy) {
@@ -338,6 +360,7 @@ bool nvfp4_linear_swiglu_pair_qpn_supported(const Tensor& x, const Weight& gate_
     // two facts the pair form adds: the widths it fuses (a decode width) and that both parents must
     // land on the same route.
     if (policy == LinearPolicy::AllowNvfp4Int8) { return false; } // that policy is not this route
+    if (pair_prepacked_paired_supported(x, gate_weight, up_weight, out, policy)) { return true; }
     if (!pair_fusion_enabled() || !qpn_route_enabled()) { return false; }
     if (x.dtype != DType::BF16 || out.dtype != DType::BF16) { return false; }
     if (!x.is_contiguous() || !out.is_contiguous() || x.ne[2] != 1 || x.ne[3] != 1 ||
@@ -392,6 +415,13 @@ void nvfp4_linear_swiglu_pair_qpn_launch(const Tensor& x, const Weight& gate_wei
     }
     const std::int32_t n = gate_weight.n;
     const std::int32_t t = x.ne[1];
+    if (pair_prepacked_paired_supported(x, gate_weight, up_weight, out, policy)) {
+        pair_trace("paired", x, gate_weight);
+        nvfp4_volta_qpn_project_prepacked_paired(static_cast<const __nv_bfloat16*>(x.data),
+                                                 gate_weight, up_weight,
+                                                 static_cast<__nv_bfloat16*>(out.data), t, stream);
+        return;
+    }
     pair_trace("split", x, gate_weight);
     auto scope        = workspace.scope();
     // The gate half unrounded, exactly as the pair composition stored it; then the up half straight
