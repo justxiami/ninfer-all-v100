@@ -105,10 +105,18 @@ inline const char* rejects(const ninfer::Weight& w) {
     using ninfer::QType;
     using ninfer::QuantLayout;
     if (w.qtype != QType::Q8_G32_FP16) { return "not Q8"; }
-    if (w.layout != QuantLayout::RowSplit) { return "not a row-split plane"; }
+    // The copy below is byte-level and the two layouts are the same size with the same bytes
+    // (core/weight.h: the prepacked form is RowSplit's bytes permuted, "same size, same bytes, same
+    // scales"), so a weight NINFER_Q8_PREPACK already permuted replicates just as well -- and the
+    // clone inherits the layout, so each rank's project() takes the same prepacked kernel rank 0
+    // does. Requiring RowSplit here rejected exactly the configuration that has the prepack on.
+    if (w.layout != QuantLayout::RowSplit && w.layout != QuantLayout::VoltaQpnPrepacked) {
+        return "not a row-split plane";
+    }
     if (w.scale_dtype != ninfer::DType::FP16) { return "scales are not FP16"; }
     if (w.group != 32) { return "not 32-k groups"; }
     if (w.qdata == nullptr || w.scales == nullptr) { return "missing plane"; }
+    if (w.qhigh != nullptr || w.high_plane_bytes != 0) { return "has a high plane"; }
     if (w.padded_shape[0] != w.n || w.padded_shape[1] != w.k) { return "padded plane"; }
     if (w.weight_divisors != nullptr || w.input_columns != nullptr) { return "multi-source"; }
     return nullptr;
