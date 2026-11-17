@@ -118,14 +118,23 @@ __global__ void prepack_q8_qpn_kernel(const std::uint8_t* __restrict__ input_cod
 template <class OutputPolicy>
 __global__ __launch_bounds__(kSplit * 32, 32 / kSplit) void q8_qpn_prepacked_kernel(
     const std::uint8_t* __restrict__ codes, const std::uint16_t* __restrict__ scales,
-    const __nv_bfloat16* __restrict__ x, int n, int k, int t, OutputPolicy output) {
+    const __nv_bfloat16* __restrict__ x, int n, int k, int t, OutputPolicy output,
+    // NINFER_MTP_FC_KSHARD: `k` is the *plane's* contracted axis, so every row pitch and the scale
+    // plane's base stay its; `k_begin`/`k_end` bound the group range this launch contracts and
+    // `x_k` is the activation's own row stride. All default to the whole axis, which is the
+    // previous addressing exactly.
+    int k_begin = 0, int k_end = 0, int x_k = 0) {
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int qp   = (lane >> 2) & 3;
     const int r    = (lane & 3) + ((lane & 16) != 0 ? 4 : 0);
-    const int groups = k / Q8RowSplitStorage::kGroupK;
-    const int first  = warp * (groups / kSplit);
-    const int end    = warp == kSplit - 1 ? groups : first + groups / kSplit;
+    const int groups   = k / Q8RowSplitStorage::kGroupK;   // the plane's, for every pitch below
+    const int slice_be = k_begin / Q8RowSplitStorage::kGroupK;
+    const int slice_en = (k_end > 0 ? k_end : k) / Q8RowSplitStorage::kGroupK;
+    const int count    = slice_en - slice_be;
+    const int first    = slice_be + warp * (count / kSplit);
+    const int end      = warp == kSplit - 1 ? slice_en : first + count / kSplit;
+    const std::int64_t x_stride = x_k > 0 ? x_k : static_cast<std::int64_t>(k);
     const std::int64_t scale_base =
         static_cast<std::int64_t>(blockIdx.x) * groups * kQtile + lane;
 
@@ -154,7 +163,7 @@ __global__ __launch_bounds__(kSplit * 32, 32 / kSplit) void q8_qpn_prepacked_ker
             half2 a[4];
             if (r < t) {
                 const uint4 raw_x = *reinterpret_cast<const uint4*>(
-                    x + static_cast<std::int64_t>(r) * k + group * 32 + sub * 8);
+                    x + static_cast<std::int64_t>(r) * x_stride + group * 32 + sub * 8);
                 const auto* value = reinterpret_cast<const __nv_bfloat16*>(&raw_x);
                 half sequential[8];
 #pragma unroll
@@ -242,6 +251,39 @@ void q8_prepack_qpn_sm70(Weight& weight, cudaStream_t stream) {
                                cudaMemcpyDeviceToDevice, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     weight.layout = QuantLayout::VoltaQpnPrepacked;
+}
+
+void q8_qpn_prepacked_project_k_shard(const __nv_bfloat16* x, const Weight& weight, float* out,
+                                      std::int32_t n, std::int32_t t, std::int32_t k_begin,
+                                      std::int32_t k_end, std::int32_t x_k, cudaStream_t stream) {
+    if (x == nullptr || out == nullptr || n != weight.n || t < 1) {
+        throw std::invalid_argument("Q8 QPN prepacked k-slice: x, out, n and t must match the weight");
+    }
+    if (weight.layout != QuantLayout::VoltaQpnPrepacked) {
+        throw std::invalid_argument("Q8 QPN prepacked k-slice: weight is not in the prepacked layout");
+    }
+    constexpr std::int32_t kGroup = Q8RowSplitStorage::kGroupK;
+    if (n % kQtile != 0 || weight.k % kGroup != 0 || k_begin < 0 || k_begin % kGroup != 0 ||
+        k_end > weight.k || k_end <= k_begin || x_k < k_end) {
+        throw std::invalid_argument("Q8 QPN prepacked k-slice: the slice does not tile the axis");
+    }
+    const auto* codes  = static_cast<const std::uint8_t*>(weight.qdata);
+    const auto* scales = static_cast<const std::uint16_t*>(weight.scales);
+    const dim3 grid(static_cast<unsigned>(n / kQtile));
+    constexpr int kThreads = kSplit * 32;
+    const std::int32_t chunk_rows = t > 8 ? 8 : t;
+    for (std::int32_t row0 = 0; row0 < t; row0 += chunk_rows) {
+        const std::int32_t remaining = t - row0;
+        const std::int32_t rows      = remaining < chunk_rows ? remaining : chunk_rows;
+        const auto* chunk_input =
+            x + static_cast<std::int64_t>(row0) * static_cast<std::int64_t>(x_k);
+        q8_qpn_prepacked_kernel<VoltaQpnFp32Output>
+            <<<grid, kThreads, 0, stream>>>(codes, scales, chunk_input, n, weight.k, rows,
+                                            VoltaQpnFp32Output{
+                                                out + static_cast<std::int64_t>(row0) * n, n},
+                                            k_begin, k_end, x_k);
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void q8_qpn_prepacked_project(const __nv_bfloat16* x, const Weight& weight, void* out,

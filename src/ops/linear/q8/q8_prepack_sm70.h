@@ -66,4 +66,12 @@ void q8_qpn_prepacked_project(const __nv_bfloat16* x, const Weight& weight, void
                               Q8PrepackedOutput kind, std::int32_t n, std::int32_t t,
                               cudaStream_t stream);
 
+// NINFER_MTP_FC_KSHARD: one rank's contiguous group range of the contracted axis, as an FP32
+// partial. `k_begin`/`k_end` bound the groups this launch contracts and `x_k` is the activation's
+// row stride (the whole axis), so a row's slice sits at `x + row * x_k + k_begin`; the plane's row
+// pitches and the scale plane's base stay the full axis's. The caller reduces the partials.
+void q8_qpn_prepacked_project_k_shard(const __nv_bfloat16* x, const Weight& weight, float* out,
+                                      std::int32_t n, std::int32_t t, std::int32_t k_begin,
+                                      std::int32_t k_end, std::int32_t x_k, cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

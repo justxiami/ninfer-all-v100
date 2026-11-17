@@ -8,6 +8,7 @@
 #include "models/qwen3_5/execution/mtp_parallel_fc.h"
 
 #include "ops/linear/q8/q58_qpn_launch.h"
+#include "ops/linear/q8/q8_prepack_sm70.h"
 #include "models/qwen3_5/execution/workspace.h"
 
 #include "core/nvtx.h"
@@ -536,12 +537,24 @@ void TextContext::mtp_forward_stem(const Tensor& ids, const Tensor& hidden,
                         }
                         Tensor partial(exchange.partial(rank, exchange_slot), DType::FP32,
                                        {width, T});
-                        ops::detail::v100_qpn_q48_project_k_shard(
-                            static_cast<const __nv_bfloat16*>(source_plane.data),
-                            *mtp_fc::weight_for_rank(static_cast<std::int32_t>(rank)),
-                            static_cast<float*>(partial.data),
-                            width, k_slice, k_slice * static_cast<std::int32_t>(rank), k_full, T,
-                            ctx_.stream);
+                        const Weight& slice_weight =
+                            *mtp_fc::weight_for_rank(static_cast<std::int32_t>(rank));
+                        const auto* slice_input =
+                            static_cast<const __nv_bfloat16*>(source_plane.data);
+                        const std::int32_t k_begin =
+                            k_slice * static_cast<std::int32_t>(rank);
+                        auto* slice_out = static_cast<float*>(partial.data);
+                        // The loader may have permuted this plane (NINFER_Q8_PREPACK): each order
+                        // has its own QPN kernel, and both take the same slice window.
+                        if (slice_weight.layout == QuantLayout::VoltaQpnPrepacked) {
+                            ops::detail::q8_qpn_prepacked_project_k_shard(
+                                slice_input, slice_weight, slice_out, width, T, k_begin,
+                                k_begin + k_slice, k_full, ctx_.stream);
+                        } else {
+                            ops::detail::v100_qpn_q48_project_k_shard(
+                                slice_input, slice_weight, slice_out, width, k_slice, k_begin,
+                                k_full, T, ctx_.stream);
+                        }
                         exchange.publish(rank, exchange_slot,
                                          static_cast<std::size_t>(values) * sizeof(float),
                                          outs[rank].data, ctx_.stream,
