@@ -59,6 +59,13 @@ void resize(const uchar4* rgb, int image_w, int image_h, int x0, int y0,
 void patchify(const uchar4* earlier, const uchar4* newest, int rows, int cols,
               const __nv_bfloat16* values, __nv_bfloat16* patches, cudaStream_t stream);
 
+// ---- both towers -------------------------------------------------------------------------------
+
+// residual += x * weight + bias: the projections [1024][2048] and [1024][3584] without a bias,
+// [768][768] and [768][3072] with one.
+void add_product(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* bias,
+                 float* residual, int outputs, int inputs, int count, cudaStream_t stream);
+
 // ---- vision ------------------------------------------------------------------------------------
 
 // Patch positions: out[p] = sum of four rows of `table`, weighted.
@@ -79,12 +86,8 @@ void vision_qkv(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float
 // Patches attend within their own span: [0, first) and [second_begin, second_begin + second).
 void vision_attention(const __nv_bfloat16* qkv, int first, int second_begin, int second,
                       __nv_bfloat16* out, cudaStream_t stream);
-void vision_attention_out(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* bias,
-                          float* residual, int count, cudaStream_t stream);
 void vision_mlp_up(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* bias,
                    __nv_bfloat16* out, int count, cudaStream_t stream);
-void vision_mlp_down(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* bias,
-                     float* residual, int count, cudaStream_t stream);
 void merger_up(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* bias,
                __nv_bfloat16* out, int count, cudaStream_t stream);
 void merger_down(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* bias, float* out,
@@ -122,25 +125,24 @@ void text_norm(const float* residual, const float* weight, float eps, __nv_bfloa
                cudaStream_t stream);
 void final_norm(const float* residual, const float* weight, float eps, float* out, int count,
                 cudaStream_t stream);
-void residual_product(const __nv_bfloat16* x, const __nv_bfloat16* weight, float* residual,
-                      int count, cudaStream_t stream); // [1024][2048]
 void swiglu_up(const __nv_bfloat16* x, const __nv_bfloat16* weight, __nv_bfloat16* out, int count,
                cudaStream_t stream);
-void swiglu_down(const __nv_bfloat16* x, const __nv_bfloat16* weight, float* residual, int count,
-                 cudaStream_t stream);
 
-// [qkv 6144 | z 2048]: the raw q, k and v for the convolution, and silu(z).
-void gdn_input(const __nv_bfloat16* x, const __nv_bfloat16* weight, __nv_bfloat16* qkv,
-               __nv_bfloat16* z, int count, cudaStream_t stream);
-void gdn_gates(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* a_log,
-               const float* dt_bias, float* g, float* beta, int count, cudaStream_t stream);
-// Causal four-tap convolution per channel, then silu. `before` holds the raw rows of the three
-// tokens before the first; null at the start of a sequence. Each output is [count][16][128].
-void gdn_convolution(const __nv_bfloat16* qkv, const __nv_bfloat16* before,
+// A recurrent layer's projections in one product, [count][kGdnWidth]: q, k and v before their
+// convolution (6144), z (2048), the gates a and b (16 each) and zeros up to a tile of rows.
+inline constexpr int kGdnWidth = 4 * geometry::kGdnInner + kTile;
+void gdn_input(const __nv_bfloat16* x, const __nv_bfloat16* weight, __nv_bfloat16* mixed,
+               int count, cudaStream_t stream);
+// g = -exp(a_log) * softplus(a + dt_bias), beta = sigmoid(b); [count][16] each.
+void gdn_gates(const __nv_bfloat16* mixed, const float* a_log, const float* dt_bias, float* g,
+               float* beta, int count, cudaStream_t stream);
+// Causal four-tap convolution per channel, then silu. `before` holds the rows of `mixed` of the
+// three tokens before the first; null at the start of a sequence. Each output is [count][16][128].
+void gdn_convolution(const __nv_bfloat16* mixed, const __nv_bfloat16* before,
                      const __nv_bfloat16* taps, __nv_bfloat16* q, __nv_bfloat16* k,
                      __nv_bfloat16* v, int count, cudaStream_t stream);
 // rms-norm of each head's 128 values, times silu(z).
-void gdn_output(const __nv_bfloat16* x, const __nv_bfloat16* z, const float* weight, float eps,
+void gdn_output(const __nv_bfloat16* x, const __nv_bfloat16* mixed, const float* weight, float eps,
                 __nv_bfloat16* out, int count, cudaStream_t stream);
 
 // [query 2048 | gate 2048 | key 512 | value 512]; the gate leaves as its sigmoid.

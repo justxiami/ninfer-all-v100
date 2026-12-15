@@ -205,12 +205,14 @@ struct Shape {
     static constexpr int kInputRows  = K;
 };
 
-template <int BM, int BN, int WM, int WN, int Stages>
-using Schedule = Bf16MmaSchedule<BM, BN, 64, WM, WN, Stages, 1, ops::Cache::cg, ops::Cache::cg,
+template <int BM, int BN, int BK, int WM, int WN, int Stages, int Blocks>
+using Schedule = Bf16MmaSchedule<BM, BN, BK, WM, WN, Stages, Blocks, ops::Cache::cg, ops::Cache::cg,
                                  Bf16MmaFragmentPipeline::PingPong, Bf16MmaRaster::TokenFast>;
 
-// The wide schedule stages 96 KiB a block. Pascal allows 48, and a matrix of 32 rows needs less.
-template <int M, int K, class Output>
+// Six blocks a processor hide one another's copies. A matrix of few rows and many columns makes
+// too few blocks for that; two blocks with a deeper ring take it. An output that reads 64 rows at
+// once asks for warps of 64.
+template <int M, int K, class Output, int WarpRows = 32>
 void product(const __nv_bfloat16* x, const __nv_bfloat16* weight, const Output& output, int rows,
              cudaStream_t stream) {
     const int count  = tiled(rows);
@@ -219,16 +221,12 @@ void product(const __nv_bfloat16* x, const __nv_bfloat16* weight, const Output& 
                                                    M / S::kBlockRows * (count / S::kBlockCols),
                                                    stream);
     };
-    if constexpr (M < 128) {
-        launch.template operator()<Schedule<M, 64, 32, 32, 2>>();
+    if constexpr (WarpRows == 64) {
+        launch.template operator()<Schedule<128, 64, 64, 64, 32, 2, 2>>();
+    } else if constexpr (M < 1024 && K > 2048) {
+        launch.template operator()<Schedule<64, 64, 64, 32, 32, 3, 2>>();
     } else {
-        if constexpr (ops::kBuildPascal) {
-            if (ops::current_device_pascal()) {
-                launch.template operator()<Schedule<64, 64, 64, 32, 2>>();
-                return;
-            }
-        }
-        launch.template operator()<Schedule<128, 64, 64, 32, 4>>();
+        launch.template operator()<Schedule<64, 64, 32, 32, 32, 2, 6>>();
     }
     check_launch("product");
 }
@@ -247,7 +245,6 @@ struct Each {
     __device__ __forceinline__ Tile tile(int) const { return {f}; }
 };
 
-// Reads a warp tile of 16-row groups by 8-token groups: value(mi, ni, high, odd).
 struct AddResidual {
     float* residual;
     int width;
@@ -304,34 +301,6 @@ struct PlainBias {
     int width;
     __device__ __forceinline__ void operator()(int row, int token, float value) const {
         out[std::size_t(token) * width + row] = value + bias[row];
-    }
-};
-
-struct GdnInput {
-    __nv_bfloat16* qkv;
-    __nv_bfloat16* z;
-    __device__ __forceinline__ void operator()(int row, int token, float value) const {
-        constexpr int raw = 3 * g::kGdnInner;
-        if (row < raw) {
-            qkv[std::size_t(token) * raw + row] = __float2bfloat16_rn(value);
-        } else {
-            z[std::size_t(token) * g::kGdnInner + row - raw] = __float2bfloat16_rn(ops::silu(value));
-        }
-    }
-};
-
-struct GdnGates {
-    const float* a_log;
-    const float* dt_bias;
-    float* g;
-    float* beta;
-    __device__ __forceinline__ void operator()(int row, int token, float value) const {
-        constexpr int heads = geometry::kGdnHeads;
-        if (row < heads) {
-            g[token * heads + row] = -expf(a_log[row]) * ops::softplus(value + dt_bias[row]);
-        } else {
-            beta[token * heads + row - heads] = ops::sigmoid(value);
-        }
     }
 };
 
@@ -799,11 +768,11 @@ __global__ void rotary_table_kernel(const int3* __restrict__ positions, RotaryAx
 constexpr int kConvRows = 32, kConvThreads = 256;
 
 __global__ void __launch_bounds__(kConvThreads)
-    gdn_convolution_kernel(const __nv_bfloat16* __restrict__ qkv,
+    gdn_convolution_kernel(const __nv_bfloat16* __restrict__ mixed,
                            const __nv_bfloat16* __restrict__ before,
                            const __nv_bfloat16* __restrict__ taps, __nv_bfloat16* __restrict__ q,
                            __nv_bfloat16* __restrict__ k, __nv_bfloat16* __restrict__ v, int count) {
-    constexpr int width = 3 * g::kGdnInner;
+    constexpr int width = 3 * g::kGdnInner, stride = kGdnWidth;
     static_assert(g::kGdnInner == kConvThreads * 8);
     const int column   = threadIdx.x * 8;
     const int channel  = int(blockIdx.x) * g::kGdnInner + column;
@@ -819,14 +788,14 @@ __global__ void __launch_bounds__(kConvThreads)
     float tap[4][8], history[3][8] = {}, now[8];
 #pragma unroll
     for (int i = 0; i < 4; ++i) { load(taps + std::size_t(i) * width + channel, tap[i]); }
-    const __nv_bfloat16* in = begin > 0 ? qkv + std::size_t(begin - 3) * width : before;
+    const __nv_bfloat16* in = begin > 0 ? mixed + std::size_t(begin - 3) * stride : before;
     if (in != nullptr) {
 #pragma unroll
-        for (int i = 0; i < 3; ++i) { load(in + i * width + channel, history[i]); }
+        for (int i = 0; i < 3; ++i) { load(in + i * stride + channel, history[i]); }
     }
 #pragma unroll 1
     for (int token = begin; token < end; ++token) {
-        load(qkv + std::size_t(token) * width + channel, now);
+        load(mixed + std::size_t(token) * stride + channel, now);
         float y[8];
 #pragma unroll
         for (int c = 0; c < 8; ++c) {
@@ -842,16 +811,34 @@ __global__ void __launch_bounds__(kConvThreads)
     }
 }
 
+// A thread takes one head of one token.
+__global__ void gdn_gates_kernel(const __nv_bfloat16* __restrict__ mixed,
+                                 const float* __restrict__ a_log,
+                                 const float* __restrict__ dt_bias, float* __restrict__ g_out,
+                                 float* __restrict__ beta, int count) {
+    constexpr int heads = g::kGdnHeads;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, token = i / heads, head = i % heads;
+    if (token >= count) { return; }
+    const __nv_bfloat16* in = mixed + std::size_t(token) * kGdnWidth + 4 * g::kGdnInner + head;
+    g_out[i] = -expf(a_log[head]) * ops::softplus(float(in[0]) + dt_bias[head]);
+    beta[i]  = ops::sigmoid(float(in[heads]));
+}
+
 // A warp takes one head of one token, a thread four values.
 __global__ void __launch_bounds__(kRowWarps * 32)
-    gdn_output_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ z,
+    gdn_output_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ mixed,
                       const float* __restrict__ weight, float eps, __nv_bfloat16* __restrict__ out) {
-    const int lane       = threadIdx.x & 31;
-    const std::size_t at = std::size_t(blockIdx.x * kRowWarps + (threadIdx.x >> 5)) * g::kGdnDim +
-                           lane * 4;
-    const uint2 bits = ops::load_vec<uint2>(x + at), gate = ops::load_vec<uint2>(z + at);
+    const int lane = threadIdx.x & 31, row = blockIdx.x * kRowWarps + (threadIdx.x >> 5);
+    const std::size_t at    = std::size_t(row) * g::kGdnDim + lane * 4;
+    const __nv_bfloat16* z = mixed + std::size_t(row / g::kGdnHeads) * kGdnWidth +
+                             3 * g::kGdnInner + row % g::kGdnHeads * g::kGdnDim + lane * 4;
+    const uint2 bits = ops::load_vec<uint2>(x + at), gate = ops::load_vec<uint2>(z);
     const float2 a = ops::bf16x2_bits_to_float2(bits.x), b = ops::bf16x2_bits_to_float2(bits.y);
-    const float2 c = ops::bf16x2_bits_to_float2(gate.x), d = ops::bf16x2_bits_to_float2(gate.y);
+    const auto gated = [](std::uint32_t bits) {
+        const float2 value = ops::bf16x2_bits_to_float2(bits);
+        return make_float2(ops::silu(value.x), ops::silu(value.y));
+    };
+    const float2 c = gated(gate.x), d = gated(gate.y);
     const float4 w = ops::load_vec<float4>(weight + lane * 4);
     const float factor = __frsqrt_rn(
         warp_sum(a.x * a.x + a.y * a.y + b.x * b.x + b.y * b.y) / float(g::kGdnDim) + eps);
@@ -1012,14 +999,14 @@ void vision_norm(const float* residual, const float* weight, const float* bias, 
 
 void vision_qkv(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* bias,
                 const float2* rotation, __nv_bfloat16* qkv, int count, cudaStream_t stream) {
-    product<3 * g::kVisionDim, g::kVisionDim>(x, weight, VisionQkv{qkv, bias, rotation}, count,
-                                              stream);
+    product<3 * g::kVisionDim, g::kVisionDim, VisionQkv, g::kVisionHeadDim>(
+        x, weight, VisionQkv{qkv, bias, rotation}, count, stream);
 }
 
 void vision_attention(const __nv_bfloat16* qkv, int first, int second_begin, int second,
                       __nv_bfloat16* out, cudaStream_t stream) {
     constexpr int d = g::kVisionHeadDim, heads = g::kVisionHeads, row = 3 * g::kVisionDim;
-    constexpr int br = 64, bc = 64, shared = (br + 2 * bc) * d * 2;
+    constexpr int br = 64, bc = 128, shared = (br + 2 * bc) * d * 2;
     const dim3 grid(blocks_for(first, br) + blocks_for(second, br), heads);
     attention_kernel<d, heads, heads, br, bc, false, StoreHeads><<<grid, br * 2, shared, stream>>>(
         Heads{qkv, row}, Heads{qkv + g::kVisionDim, row}, Heads{qkv + 2 * g::kVisionDim, row}, 0,
@@ -1027,23 +1014,11 @@ void vision_attention(const __nv_bfloat16* qkv, int first, int second_begin, int
     check_launch("vision attention");
 }
 
-void vision_attention_out(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* bias,
-                          float* residual, int count, cudaStream_t stream) {
-    product<g::kVisionDim, g::kVisionDim>(
-        x, weight, Each<AddResidualBias>{{residual, bias, g::kVisionDim}}, count, stream);
-}
-
 void vision_mlp_up(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* bias,
                    __nv_bfloat16* out, int count, cudaStream_t stream) {
     product<g::kVisionWidth, g::kVisionDim>(x, weight,
                                             Each<GeluTanh>{{out, bias, g::kVisionWidth}}, count,
                                             stream);
-}
-
-void vision_mlp_down(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* bias,
-                     float* residual, int count, cudaStream_t stream) {
-    product<g::kVisionDim, g::kVisionWidth>(
-        x, weight, Each<AddResidualBias>{{residual, bias, g::kVisionDim}}, count, stream);
 }
 
 void merger_up(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* bias,
@@ -1081,48 +1056,57 @@ void final_norm(const float* residual, const float* weight, float eps, float* ou
     row_norm<g::kHidden, false, true>(residual, nullptr, weight, nullptr, eps, out, count, stream);
 }
 
-void residual_product(const __nv_bfloat16* x, const __nv_bfloat16* weight, float* residual,
-                      int count, cudaStream_t stream) {
-    static_assert(g::kGdnInner == g::kHeads * g::kHeadDim);
-    product<g::kHidden, g::kGdnInner>(x, weight, Each<AddResidual>{{residual, g::kHidden}}, count,
-                                      stream);
-}
-
 void swiglu_up(const __nv_bfloat16* x, const __nv_bfloat16* weight, __nv_bfloat16* out, int count,
                cudaStream_t stream) {
     product<2 * g::kWidth, g::kHidden>(x, weight, SwigluUp{out}, count, stream);
 }
 
-void swiglu_down(const __nv_bfloat16* x, const __nv_bfloat16* weight, float* residual, int count,
-                 cudaStream_t stream) {
-    product<g::kHidden, g::kWidth>(x, weight, Each<AddResidual>{{residual, g::kHidden}}, count,
+void add_product(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* bias,
+                 float* residual, int outputs, int inputs, int count, cudaStream_t stream) {
+    const auto run = [&]<int M, int K, bool Biased>() {
+        if (outputs != M || inputs != K || (bias != nullptr) != Biased) { return false; }
+        if constexpr (Biased) {
+            product<M, K>(x, weight, Each<AddResidualBias>{{residual, bias, M}}, count, stream);
+        } else {
+            product<M, K>(x, weight, Each<AddResidual>{{residual, M}}, count, stream);
+        }
+        return true;
+    };
+    static_assert(g::kGdnInner == g::kHeads * g::kHeadDim);
+    if (!run.operator()<g::kHidden, g::kGdnInner, false>() &&
+        !run.operator()<g::kHidden, g::kWidth, false>() &&
+        !run.operator()<g::kVisionDim, g::kVisionDim, true>() &&
+        !run.operator()<g::kVisionDim, g::kVisionWidth, true>()) {
+        throw std::invalid_argument("dexter: no product of this shape");
+    }
+}
+
+void gdn_input(const __nv_bfloat16* x, const __nv_bfloat16* weight, __nv_bfloat16* mixed,
+               int count, cudaStream_t stream) {
+    product<kGdnWidth, g::kHidden>(x, weight, Bf16MmaContiguousOutput{mixed, kGdnWidth}, count,
                                    stream);
 }
 
-void gdn_input(const __nv_bfloat16* x, const __nv_bfloat16* weight, __nv_bfloat16* qkv,
-               __nv_bfloat16* z, int count, cudaStream_t stream) {
-    product<4 * g::kGdnInner, g::kHidden>(x, weight, Each<GdnInput>{{qkv, z}}, count, stream);
+void gdn_gates(const __nv_bfloat16* mixed, const float* a_log, const float* dt_bias, float* g_out,
+               float* beta, int count, cudaStream_t stream) {
+    gdn_gates_kernel<<<blocks_for(count * g::kGdnHeads, 256), 256, 0, stream>>>(
+        mixed, a_log, dt_bias, g_out, beta, count);
+    check_launch("recurrent gates");
 }
 
-void gdn_gates(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* a_log,
-               const float* dt_bias, float* g_out, float* beta, int count, cudaStream_t stream) {
-    product<2 * g::kGdnHeads, g::kHidden>(
-        x, weight, Each<GdnGates>{{a_log, dt_bias, g_out, beta}}, count, stream);
-}
-
-void gdn_convolution(const __nv_bfloat16* qkv, const __nv_bfloat16* before,
+void gdn_convolution(const __nv_bfloat16* mixed, const __nv_bfloat16* before,
                      const __nv_bfloat16* taps, __nv_bfloat16* q, __nv_bfloat16* k,
                      __nv_bfloat16* v, int count, cudaStream_t stream) {
     gdn_convolution_kernel<<<dim3(3, blocks_for(count, kConvRows)), kConvThreads, 0, stream>>>(
-        qkv, before, taps, q, k, v, count);
+        mixed, before, taps, q, k, v, count);
     check_launch("convolution");
 }
 
-void gdn_output(const __nv_bfloat16* x, const __nv_bfloat16* z, const float* weight, float eps,
+void gdn_output(const __nv_bfloat16* x, const __nv_bfloat16* mixed, const float* weight, float eps,
                 __nv_bfloat16* out, int count, cudaStream_t stream) {
     static_assert(g::kGdnHeads % kRowWarps == 0);
     gdn_output_kernel<<<count * (g::kGdnHeads / kRowWarps), kRowWarps * 32, 0, stream>>>(
-        x, z, weight, eps, out);
+        x, mixed, weight, eps, out);
     check_launch("recurrent output");
 }
 
@@ -1145,11 +1129,21 @@ void causal_attention(const __nv_bfloat16* query, const __nv_bfloat16* key,
                       const __nv_bfloat16* value, const __nv_bfloat16* gate, __nv_bfloat16* out,
                       int first, int count, cudaStream_t stream) {
     constexpr int d = g::kHeadDim, wide = g::kHeads * d, narrow = g::kKvHeads * d;
-    constexpr int br = 32, bc = 32, shared = (br + 2 * bc) * d * 2;
-    attention_kernel<d, g::kHeads, g::kKvHeads, br, bc, true, StoreGated>
-        <<<dim3(blocks_for(count, br), g::kHeads), br * 2, shared, stream>>>(
+    const auto launch = [&]<int Br, int Bc>() {
+        constexpr auto kernel =
+            attention_kernel<d, g::kHeads, g::kKvHeads, Br, Bc, true, StoreGated>;
+        constexpr int shared = (Br + 2 * Bc) * d * 2;
+        if constexpr (shared > 48 * 1024) { ninfer::raise_dynamic_shared_memory(kernel, shared); }
+        kernel<<<dim3(blocks_for(count, Br), g::kHeads), Br * 2, shared, stream>>>(
             Heads{query, wide}, Heads{key, narrow}, Heads{value, narrow}, first, count, 0, 0,
             StoreGated{out, gate, wide});
+    };
+    // Wide tiles stage 96 KiB a block; cards before Ampere allow 48 or 64.
+    if (ops::current_device_tier() >= ops::DeviceTier::Ampere) {
+        launch.operator()<64, 64>();
+    } else {
+        launch.operator()<32, 32>();
+    }
     check_launch("causal attention");
 }
 

@@ -7,11 +7,13 @@ model generates no tokens. The release runs the backbone in BF16, so the artifac
 BF16 and nothing the release computes with is lost. Norms, biases, the position table and the heads
 are FP32.
 
-Two matrices are stored in the row order the engine's fused kernels read:
+Three matrices are stored in the row order the engine's fused kernels read:
 
   * `attention/query` and `attention/gate` are the halves of each head's `q_proj` rows;
   * `mlp/gate_up` alternates 8 rows of `gate_proj` with the same 8 rows of `up_proj`, so one
-    16-row tensor-core tile holds both factors of its SwiGLU products.
+    16-row tensor-core tile holds both factors of its SwiGLU products;
+  * `gdn/gates` holds the rows of `in_proj_a` and `in_proj_b`, then zeros up to 64 rows: the engine
+    computes whole 64-row tiles.
 
     python -m tools.convert --model dexter-1-0.8b --recipe dexter_bf16 --out dexter-1-0.8b.ninfer
 
@@ -37,6 +39,8 @@ BACKBONE = "Qwen3_5ForConditionalGeneration"
 _VLM = "model.vlm_with_expert.vlm.model."
 # Rows of each factor in one m16 tensor-core tile of mlp/gate_up.
 GATE_UP_ROWS = 8
+# Rows of a tile of the engine\'s products.
+TILE_ROWS = 64
 
 
 def is_dexter(root: Path) -> bool:
@@ -171,6 +175,20 @@ def interleaved_rows(first: LogicalSource, second: LogicalSource, block: int) ->
     return LogicalSource((2 * n, k), f"interleave{block}({first.label}, {second.label})", read)
 
 
+def filled_rows(sources: tuple[LogicalSource, ...], rows: int) -> LogicalSource:
+    """The rows of every source in turn, then zeros up to `rows`."""
+
+    k = sources[0].shape[1]
+    if any(source.shape[1] != k for source in sources) or sum(s.shape[0] for s in sources) > rows:
+        raise ValueError("these matrices do not fit the rows asked for")
+
+    def read(begin: int, end: int) -> torch.Tensor:
+        whole = torch.cat([source.values() for source in sources])
+        return torch.nn.functional.pad(whole, (0, rows * k - whole.numel()))[begin:end]
+
+    return LogicalSource((rows, k), f"fill{rows}({', '.join(s.label for s in sources)})", read)
+
+
 def columns_of(source: LogicalSource, first: int, last: int) -> LogicalSource:
     rows, columns = source.shape
     return LogicalSource(
@@ -244,8 +262,9 @@ def build_model(root: Path, store: SafetensorsSource, statistics: SafetensorsSou
             g, a = p + "gdn/", s + "linear_attn."
             add(g + "qkv", a + "in_proj_qkv.weight", (qkv, h))
             add(g + "z", a + "in_proj_z.weight", (gdn_values * gd, h))
-            add(g + "a", a + "in_proj_a.weight", (gdn_values, h))
-            add(g + "b", a + "in_proj_b.weight", (gdn_values, h))
+            add(g + "gates", filled_rows(tuple(
+                tensor_source(store, a + f"in_proj_{role}.weight", (gdn_values, h))
+                for role in "ab"), TILE_ROWS), (TILE_ROWS, h))
             add(g + "a_log", a + "A_log", (gdn_values,), "fp32")
             add(g + "dt_bias", a + "dt_bias", (gdn_values,), "fp32")
             taps = text["linear_conv_kernel_dim"]
@@ -329,8 +348,7 @@ def dexter_bf16(model, recipe, sources):
     for i, kind in enumerate(model.config["layer_types"]):
         p = f"text/layers/{i}/"
         if kind == "linear_attention":
-            recipe.group([p + "gdn/qkv", p + "gdn/z"])
-            recipe.group([p + "gdn/a", p + "gdn/b"])
+            recipe.group([p + "gdn/" + role for role in ("qkv", "z", "gates")])
         else:
             recipe.group([p + "attention/" + role for role in ("query", "gate", "key", "value")])
 

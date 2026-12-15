@@ -20,7 +20,6 @@ using Half  = __nv_bfloat16;
 constexpr int kGdnLayers       = g::kLayers - g::kLayers / 4;
 constexpr int kAttentionLayers = g::kLayers / 4;
 constexpr int kKvWidth         = g::kKvHeads * g::kHeadDim;
-constexpr int kRawWidth        = 3 * g::kGdnInner;
 constexpr int kHistoryRows     = g::kConvTaps - 1;
 constexpr std::size_t kStateFloats = std::size_t(g::kGdnDim) * g::kGdnDim * g::kGdnHeads;
 
@@ -52,7 +51,7 @@ struct VisionBuffers {
 };
 
 struct TextBuffers {
-    Half *normed, *raw, *z, *q, *k, *v, *recurrent, *product, *query, *gate, *attended, *up;
+    Half *normed, *mixed, *q, *k, *v, *recurrent, *product, *query, *gate, *attended, *up;
     float *g_gate, *beta;
     float* last_states;
 
@@ -60,8 +59,7 @@ struct TextBuffers {
     TextBuffers(A& a, int rows) {
         const std::size_t n = std::size_t(rows);
         normed      = take<Half>(a, n * g::kHidden);
-        raw         = take<Half>(a, n * kRawWidth);
-        z           = take<Half>(a, n * g::kGdnInner);
+        mixed       = take<Half>(a, n * kernels::kGdnWidth);
         q           = take<Half>(a, n * g::kGdnInner);
         k           = take<Half>(a, n * g::kGdnInner);
         v           = take<Half>(a, n * g::kGdnInner);
@@ -245,7 +243,7 @@ void Executor::reserve(SessionCache& s, int tokens) {
             s.prompt_query_ = take<float>(a, std::size_t(capacity) * g::kPointerDim);
             for (auto& snapshot : s.snapshot_) {
                 snapshot.states  = take<float>(a, kGdnLayers * kStateFloats);
-                snapshot.history = take<Half>(a, std::size_t(kGdnLayers) * kHistoryRows * kRawWidth);
+                snapshot.history = take<Half>(a, std::size_t(kGdnLayers) * kHistoryRows * k::kGdnWidth);
             }
         };
         WorkspaceLayoutBuilder dry;
@@ -338,6 +336,7 @@ void Executor::encode_images(SessionCache& s, const HistoryWindow& window, const
 
     k::embed_patches(b.patches, w.patch_embedding.weight, w.patch_embedding.bias, positions,
                      b.residual, rows, on);
+    constexpr int d = g::kVisionDim;
     for (const auto& block : w.blocks) {
         k::vision_norm(b.residual, block.norm1.weight, block.norm1.bias, b.normed, rows, on);
         k::vision_qkv(b.normed, block.qkv.weight, block.qkv.bias, rotation, b.qkv, rows, on);
@@ -346,11 +345,10 @@ void Executor::encode_images(SessionCache& s, const HistoryWindow& window, const
         } else {
             k::vision_attention(b.qkv, screen ? first : second, 0, 0, b.attended, on);
         }
-        k::vision_attention_out(b.attended, block.output.weight, block.output.bias, b.residual,
-                                rows, on);
+        add_product(b.attended, block.output.weight, block.output.bias, b.residual, d, d, rows);
         k::vision_norm(b.residual, block.norm2.weight, block.norm2.bias, b.normed, rows, on);
         k::vision_mlp_up(b.normed, block.up.weight, block.up.bias, b.up, rows, on);
-        k::vision_mlp_down(b.up, block.down.weight, block.down.bias, b.residual, rows, on);
+        add_product(b.up, block.down.weight, block.down.bias, b.residual, d, g::kVisionWidth, rows);
     }
     k::vision_norm(b.residual, w.merger_norm.weight, w.merger_norm.bias, b.normed, rows, on);
     k::merger_up(b.normed, w.merger_up.weight, w.merger_up.bias, b.merged_up, rows / 4, on);
@@ -363,6 +361,13 @@ void Executor::encode_images(SessionCache& s, const HistoryWindow& window, const
     };
     if (screen) { keep(s.screen_, 0, first); }
     if (fovea) { keep(s.fovea_, second_begin, second); }
+}
+
+void Executor::add_product(const Half* x, const Half* weight, const float* bias, float* residual,
+                           int outputs, int inputs, int rows) {
+    if (!products_.add(x, weight, bias, residual, outputs, inputs, rows, device_.stream)) {
+        k::add_product(x, weight, bias, residual, outputs, inputs, rows, device_.stream);
+    }
 }
 
 void Executor::run_layers(SessionCache& s, const Plan& plan, float* residual,
@@ -387,15 +392,19 @@ void Executor::run_layers(SessionCache& s, const Plan& plan, float* residual,
                                 on);
             k::causal_attention(b.query, s.key_ + layer, s.value_ + layer, b.gate, b.attended,
                                 plan.start, rows, on);
-            k::residual_product(b.attended, w.attention_output, residual, rows, on);
+            add_product(b.attended, w.attention_output, nullptr, residual, g::kHidden, g::kGdnInner,
+                        rows);
         } else {
             const std::size_t state   = std::size_t(gdn) * kStateFloats;
-            const std::size_t history = std::size_t(gdn) * kHistoryRows * kRawWidth;
+            const std::size_t history = std::size_t(gdn) * kHistoryRows * k::kGdnWidth;
             ++gdn;
             const auto* resumed = plan.resume < 0 ? nullptr : &s.snapshot_[std::size_t(plan.resume)];
-            k::gdn_input(b.normed, w.gdn_input, b.raw, b.z, rows, on);
-            k::gdn_gates(b.normed, w.gdn_gates, w.a_log, w.dt_bias, b.g_gate, b.beta, rows, on);
-            k::gdn_convolution(b.raw, resumed ? resumed->history + history : nullptr, w.convolution,
+            if (!products_.multiply(b.normed, w.gdn_input, b.mixed, k::kGdnWidth, g::kHidden, rows,
+                                    on)) {
+                k::gdn_input(b.normed, w.gdn_input, b.mixed, rows, on);
+            }
+            k::gdn_gates(b.mixed, w.a_log, w.dt_bias, b.g_gate, b.beta, rows, on);
+            k::gdn_convolution(b.mixed, resumed ? resumed->history + history : nullptr, w.convolution,
                                b.q, b.k, b.v, rows, on);
             const float* from = resumed ? resumed->states + state : zero_states_;
             int begin         = 0;
@@ -423,17 +432,17 @@ void Executor::run_layers(SessionCache& s, const Plan& plan, float* residual,
                 const int end  = stop.tokens - plan.start;
                 run(end, snapshot.states + state);
                 CUDA_CHECK(cudaMemcpyAsync(snapshot.history + history,
-                                           b.raw + std::size_t(end - kHistoryRows) * kRawWidth,
-                                           std::size_t(kHistoryRows) * kRawWidth * sizeof(Half),
+                                           b.mixed + std::size_t(end - kHistoryRows) * k::kGdnWidth,
+                                           std::size_t(kHistoryRows) * k::kGdnWidth * sizeof(Half),
                                            cudaMemcpyDeviceToDevice, on));
             }
             run(rows, b.last_states);
-            k::gdn_output(b.recurrent, b.z, w.gdn_norm, eps, b.product, rows, on);
-            k::residual_product(b.product, w.gdn_output, residual, rows, on);
+            k::gdn_output(b.recurrent, b.mixed, w.gdn_norm, eps, b.product, rows, on);
+            add_product(b.product, w.gdn_output, nullptr, residual, g::kHidden, g::kGdnInner, rows);
         }
         k::text_norm(residual, w.mlp_norm, eps, b.normed, rows, on);
         k::swiglu_up(b.normed, w.gate_up, b.up, rows, on);
-        k::swiglu_down(b.up, w.down, residual, rows, on);
+        add_product(b.up, w.down, nullptr, residual, g::kHidden, g::kWidth, rows);
     }
 }
 

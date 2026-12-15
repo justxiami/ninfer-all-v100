@@ -9,6 +9,7 @@ target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/jpeg.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/kernels.cu"
   "${CMAKE_CURRENT_LIST_DIR}/layout.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/library_products.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/pixels.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/readout.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/view.cpp"

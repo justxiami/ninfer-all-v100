@@ -3,6 +3,7 @@
 #include "artifact/binder.h"
 #include "artifact/reader.h"
 #include "artifact/views.h"
+#include "models/dexter/kernels.h"
 
 #include <stdexcept>
 #include <string_view>
@@ -108,8 +109,8 @@ void bind_text(Table& t, const TextConfig& config, Weights& w) {
         } else {
             const std::string a = p + "gdn/";
             constexpr int inner = g::kGdnInner;
-            t.joined(a, {{"qkv", 3 * inner}, {"z", inner}}, g::kHidden, layer.gdn_input);
-            t.joined(a, {{"a", g::kGdnHeads}, {"b", g::kGdnHeads}}, g::kHidden, layer.gdn_gates);
+            t.joined(a, {{"qkv", 3 * inner}, {"z", inner}, {"gates", kernels::kTile}}, g::kHidden,
+                     layer.gdn_input);
             t.values(a + "a_log", {g::kGdnHeads}, layer.a_log);
             t.values(a + "dt_bias", {g::kGdnHeads}, layer.dt_bias);
             t.matrix(a + "convolution", g::kConvTaps, 3 * inner, layer.convolution);

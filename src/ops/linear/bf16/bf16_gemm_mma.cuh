@@ -69,7 +69,7 @@ struct Bf16MmaSchedule {
     static_assert(kBlockRows > 0 && kBlockCols > 0 && kBlockK > 0);
     static_assert(kBlockRows % kWarpRows == 0 && kBlockCols % kWarpCols == 0);
     static_assert(kWarpRows % 16 == 0 && kWarpCols % 8 == 0);
-    static_assert(kBlockK % 64 == 0);
+    static_assert(kBlockK == 32 || kBlockK % 64 == 0);
     static_assert(kPipelineStages >= 2 && kPipelineStages <= 8);
     static_assert(kMinBlocks >= 1);
     static_assert(kWarps >= 1 && kThreads <= 1024);
@@ -121,6 +121,9 @@ template <class Schedule>
 __device__ __forceinline__ int bf16_mma_shared_col(int row, int col) {
     if constexpr (Schedule::kSwizzle == Bf16MmaSwizzle::Plain) {
         return col;
+    } else if constexpr (Schedule::kBlockK == 32) {
+        // Rows of 64 bytes: two fill a line of banks, so a pair of rows shares its permutation.
+        return (((col >> 3) ^ ((row >> 1) & 3)) << 3) + (col & 7);
     } else {
         return (col & ~63) + ((((col & 63) >> 3) ^ (row & 7)) << 3) + (col & 7);
     }

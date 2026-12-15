@@ -24,8 +24,8 @@ using Values = const float*;         // device
 
 struct LayerWeights {
     Values input_norm = nullptr, mlp_norm = nullptr;
-    // Gated DeltaNet: [qkv | z], [a | b].
-    Matrix gdn_input = nullptr, gdn_gates = nullptr, convolution = nullptr, gdn_output = nullptr;
+    // Gated DeltaNet: [qkv | z | gates], the gates [a | b | zeros] up to a tile of rows.
+    Matrix gdn_input = nullptr, convolution = nullptr, gdn_output = nullptr;
     Values a_log = nullptr, dt_bias = nullptr, gdn_norm = nullptr;
     // Full attention: [query | gate | key | value].
     Matrix attention_input = nullptr, attention_output = nullptr;
