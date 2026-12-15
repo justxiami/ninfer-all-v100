@@ -1,0 +1,216 @@
+from __future__ import annotations
+
+import json
+
+import pytest
+import torch
+
+from tools.artifact.reader import Artifact
+from tools.convert import dexter
+from tools.convert.__main__ import main
+from tools.convert.sources.logical import LogicalSource
+
+HIDDEN, VOCAB, WIDTH, HEADS, KV_HEADS, HEAD_DIM = 32, 64, 48, 2, 1, 16
+KEYS, VALUES, GDN_DIM, VISION, VISION_WIDTH, PATCH, SIDE = 2, 2, 128, 24, 40, 4, 4
+TYPES = ["linear_attention", "full_attention"]
+
+
+def _backbone():
+    return {
+        "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "vision_start_token_id": 60, "vision_end_token_id": 61,
+        "text_config": {
+            "attention_bias": False, "attn_output_gate": True, "hidden_act": "silu",
+            "mlp_only_layers": [], "hidden_size": HIDDEN, "intermediate_size": WIDTH,
+            "vocab_size": VOCAB, "num_hidden_layers": 2, "num_attention_heads": HEADS,
+            "num_key_value_heads": KV_HEADS, "head_dim": HEAD_DIM, "linear_num_key_heads": KEYS,
+            "linear_num_value_heads": VALUES, "linear_key_head_dim": GDN_DIM,
+            "linear_value_head_dim": GDN_DIM, "linear_conv_kernel_dim": 4, "layer_types": TYPES,
+            "rms_norm_eps": 1e-6, "eos_token_id": 59, "rope_parameters": {
+                "rope_type": "default", "mrope_interleaved": True, "rope_theta": 1e7,
+                "partial_rotary_factor": 0.25, "mrope_section": [1, 1, 0]}},
+        "vision_config": {
+            "deepstack_visual_indexes": [], "hidden_act": "gelu_pytorch_tanh", "in_channels": 3,
+            "depth": 1, "hidden_size": VISION, "intermediate_size": VISION_WIDTH, "num_heads": 2,
+            "num_position_embeddings": SIDE * SIDE, "out_hidden_size": HIDDEN,
+            "patch_size": PATCH, "spatial_merge_size": 2, "temporal_patch_size": 2}}
+
+
+def _policy():
+    return {
+        "resize_imgs_with_padding": None, "max_lm_image_tokens": None, "enable_pointer_head": True,
+        "pointer_global_first": True, "enable_intent_token": True, "history_stride": 1,
+        "coordinate_space": "pixels", "action_expert": "step", "prefix_layout": 2,
+        "history_pos_embed": True, "include_instruction_age": False, "action_dim": 5,
+        "vlm_backbone": "qwen3_5", "enable_task_status_head": True, "chunk_size": 4,
+        "fovea_crop_px": 224, "fovea_render_px": 672, "pointer_head_hidden_size": 8,
+        "status_token_count": 2, "shared_action_token_count": 2, "action_offset": 2,
+        "control_hz": 30, "click_hold_ms": 50, "n_history_cursor_states": 60,
+        "input_frame_stride_ms": 200, "max_image_pixels": 518400, "tokenizer_max_length": 512,
+        "pixel_mean_xy": [650.0, 382.0], "pixel_scale_px": 296.0}
+
+
+def _tensors():
+    text, visual = dexter._VLM + "language_model.", dexter._VLM + "visual."
+    shapes = {
+        text + "embed_tokens.weight": (VOCAB, HIDDEN), text + "norm.weight": (HIDDEN,),
+        visual + "patch_embed.proj.weight": (VISION, 3, 2, PATCH, PATCH),
+        visual + "patch_embed.proj.bias": (VISION,),
+        visual + "pos_embed.weight": (SIDE * SIDE, VISION),
+        visual + "merger.norm.weight": (VISION,), visual + "merger.norm.bias": (VISION,),
+        "model.head_tokens.weight": (4, HIDDEN),
+    }
+    qkv = (2 * KEYS + VALUES) * GDN_DIM
+    for i, kind in enumerate(TYPES):
+        p = f"{text}layers.{i}."
+        shapes |= {p + "input_layernorm.weight": (HIDDEN,),
+                   p + "post_attention_layernorm.weight": (HIDDEN,),
+                   p + "mlp.gate_proj.weight": (WIDTH, HIDDEN),
+                   p + "mlp.up_proj.weight": (WIDTH, HIDDEN),
+                   p + "mlp.down_proj.weight": (HIDDEN, WIDTH)}
+        if kind == "linear_attention":
+            a = p + "linear_attn."
+            shapes |= {a + "in_proj_qkv.weight": (qkv, HIDDEN),
+                       a + "in_proj_z.weight": (VALUES * GDN_DIM, HIDDEN),
+                       a + "in_proj_a.weight": (VALUES, HIDDEN),
+                       a + "in_proj_b.weight": (VALUES, HIDDEN), a + "A_log": (VALUES,),
+                       a + "dt_bias": (VALUES,), a + "conv1d.weight": (qkv, 1, 4),
+                       a + "norm.weight": (GDN_DIM,),
+                       a + "out_proj.weight": (HIDDEN, VALUES * GDN_DIM)}
+        else:
+            a = p + "self_attn."
+            shapes |= {a + "q_proj.weight": (2 * HEADS * HEAD_DIM, HIDDEN),
+                       a + "k_proj.weight": (KV_HEADS * HEAD_DIM, HIDDEN),
+                       a + "v_proj.weight": (KV_HEADS * HEAD_DIM, HIDDEN),
+                       a + "q_norm.weight": (HEAD_DIM,), a + "k_norm.weight": (HEAD_DIM,),
+                       a + "o_proj.weight": (HIDDEN, HEADS * HEAD_DIM)}
+
+    def affine(name, rows, columns):
+        shapes[name + ".weight"], shapes[name + ".bias"] = (rows, columns), (rows,)
+
+    block = visual + "blocks.0."
+    for norm in ("norm1", "norm2"):
+        shapes[block + norm + ".weight"] = shapes[block + norm + ".bias"] = (VISION,)
+    affine(block + "attn.qkv", 3 * VISION, VISION)
+    affine(block + "attn.proj", VISION, VISION)
+    affine(block + "mlp.linear_fc1", VISION_WIDTH, VISION)
+    affine(block + "mlp.linear_fc2", VISION, VISION_WIDTH)
+    affine(visual + "merger.linear_fc1", 4 * VISION, 4 * VISION)
+    affine(visual + "merger.linear_fc2", HIDDEN, 4 * VISION)
+    affine("model.state_proj", HIDDEN, 5)
+    affine("model.pointer_head.query", 8, 2 * HIDDEN)
+    affine("model.pointer_head.key", 8, HIDDEN + 2)
+    affine("model.pointer_head.prompt_query", 8, HIDDEN)
+    affine("model.step_expert.projection", 7, 2 * HIDDEN)
+    affine("model.task_status_head.projection", 3, 2 * HIDDEN)
+    generator = torch.Generator().manual_seed(7)
+    return {name: torch.randn(shape, generator=generator) for name, shape in shapes.items()}
+
+
+@pytest.fixture
+def release(tmp_path):
+    safetensors = pytest.importorskip("safetensors.torch")
+    root = tmp_path / "dexter"
+    (root / "pretrained_model").mkdir(parents=True)
+    (root / "processor").mkdir()
+    tensors = _tensors()
+    safetensors.save_file(tensors, root / "pretrained_model/model.safetensors")
+    half = torch.full((5,), 0.5)
+    safetensors.save_file(
+        {f"{group}.{name}": half.clone() for group in ("observation.state", "action")
+         for name in ("mean", "std")},
+        root / "pretrained_model/policy_preprocessor_step_5_normalizer_processor.safetensors")
+
+    def dump(path, value):
+        (root / path).write_text(json.dumps(value))
+
+    dump("pretrained_model/config.json", _policy())
+    dump("processor/config.json", _backbone())
+    dump("processor/preprocessor_config.json", {
+        "image_mean": [0.5] * 3, "image_std": [0.5] * 3, "size": {"shortest_edge": 65536}})
+    dump("processor/tokenizer.json", {
+        "model": {"type": "BPE", "vocab": {f"t{i}": i for i in range(VOCAB)}, "merges": []},
+        "added_tokens": []})
+    dump("processor/tokenizer_config.json", {})
+    dump("model_settings.json", {
+        "name": "dexter-test", "play": {"button_threshold": 0.5, "cursor_deadzone": 0.0,
+                                        "scroll_threshold": 0.5, "scroll_gain": 1.0},
+        "combine": {"name": "play_to_end", "numbers": {}},
+        "step_status": {"complete_threshold": 0.9, "impossible_threshold": 0.9}})
+    return root, tensors
+
+
+def _placed(artifact, name):
+    """The object that holds a parameter and its range of values there."""
+
+    binding = artifact.directory.bindings[name]
+    if "object" in binding:
+        return binding["object"], (0, None)
+    part, = binding["parts"]
+    return part["object"], part["range"]
+
+
+def _stored(artifact, name):
+    """The logical values of one parameter, read through its binding."""
+
+    key, (begin, end) = _placed(artifact, name)
+    dtype = {"bf16": torch.bfloat16, "fp32": torch.float32}[artifact.object(key).format]
+    values = torch.frombuffer(bytearray(artifact.read_object(key)), dtype=dtype)
+    return values[begin:end].float()
+
+
+def test_release_folder_converts_to_one_artifact(release, tmp_path):
+    root, tensors = release
+    out = tmp_path / "dexter.ninfer"
+    main(["--model", str(root), "--recipe", "dexter_bf16", "--out", str(out), "--device", "cpu"])
+    text = dexter._VLM + "language_model.layers."
+
+    def bf16(value):
+        return value.to(torch.bfloat16).float().reshape(-1)
+
+    with Artifact(out) as artifact:
+        config = artifact.directory.components["text"]["config"]
+        assert config["architectures"] == ["DexterPolicy"]
+        assert config["policy"]["action_offset"] == 2
+        assert artifact.directory.components["vision"]["target"] == "text"
+        # One 16-row tile of gate_up holds 8 gate rows and the same 8 up rows.
+        gate, up = (tensors[f"{text}0.mlp.{name}_proj.weight"] for name in ("gate", "up"))
+        paired = torch.cat([torch.cat([gate[r:r + 8], up[r:r + 8]]) for r in range(0, WIDTH, 8)])
+        assert torch.equal(_stored(artifact, "text/layers/0/mlp/gate_up"), bf16(paired))
+        # Each head's q_proj rows are its query, then its output gate.
+        both = tensors[f"{text}1.self_attn.q_proj.weight"].reshape(HEADS, 2, HEAD_DIM, HIDDEN)
+        assert torch.equal(_stored(artifact, "text/layers/1/attention/query"), bf16(both[:, 0]))
+        assert torch.equal(_stored(artifact, "text/layers/1/attention/gate"), bf16(both[:, 1]))
+        taps = tensors[f"{text}0.linear_attn.conv1d.weight"][:, 0].T
+        assert torch.equal(_stored(artifact, "text/layers/0/gdn/convolution"), bf16(taps))
+        norm = tensors[f"{text}0.input_layernorm.weight"]
+        assert torch.equal(_stored(artifact, "text/layers/0/input_norm"), norm)
+        # The projections one kernel computes lie in one object, in its row order.
+        for names in (("0/gdn/qkv", "0/gdn/z"), ("0/gdn/a", "0/gdn/b"),
+                      tuple(f"1/attention/{r}" for r in ("query", "gate", "key", "value"))):
+            placed = [_placed(artifact, "text/layers/" + name) for name in names]
+            assert len({key for key, _ in placed}) == 1
+            assert [span[0] for _, span in placed[1:]] == [span[1] for _, span in placed[:-1]]
+
+
+def test_interleaved_rows_read_any_range():
+    first, second = torch.arange(48.0).reshape(16, 3), -torch.arange(48.0).reshape(16, 3)
+
+    def source(value):
+        return LogicalSource((16, 3), "m", lambda begin, end: value.reshape(-1)[begin:end])
+
+    rows = dexter.interleaved_rows(source(first), source(second), 8)
+    whole = torch.cat([first[:8], second[:8], first[8:], second[8:]]).reshape(-1)
+    for begin, end in ((0, 96), (5, 7), (20, 80), (23, 25), (95, 96)):
+        assert torch.equal(rows.values(begin, end), whole[begin:end])
+
+
+@pytest.mark.parametrize("change", [
+    {"prefix_layout": 1}, {"action_expert": "chunk"}, {"history_stride": 2}])
+def test_other_policies_are_refused(release, tmp_path, change):
+    root, _ = release
+    path = root / "pretrained_model/config.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | change))
+    with pytest.raises(ValueError, match=next(iter(change))):
+        main(["--model", str(root), "--recipe", "dexter_bf16", "--out",
+              str(tmp_path / "out.ninfer"), "--device", "cpu"])

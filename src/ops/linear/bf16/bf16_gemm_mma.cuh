@@ -322,28 +322,36 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) void bf16
         }
     }
 
+    // An output whose epilogue combines rows takes its warp's whole tile instead: value
+    // accum[mi][ni][2 * (row >= 8) + (token & 1)] is at parent row m0 + wm * WM + mi * 16 + gid
+    // (+ 8) and token n0 + wn * WN + ni * 8 + 2 * lid (+ 1).
+    if constexpr (requires { output_tile.store_warp(0, 0, 0, 0, accum); }) {
+        static_assert(FullTokens, "a warp tile output writes whole token tiles");
+        output_tile.store_warp(m0 + wm * WM, n0 + wn * WN, gid, lid, accum);
+    } else {
 #pragma unroll
-    for (int mi = 0; mi < MT; ++mi) {
-        const int row0 = m0 + wm * WM + mi * 16 + gid;
-        const int row1 = row0 + 8;
+        for (int mi = 0; mi < MT; ++mi) {
+            const int row0 = m0 + wm * WM + mi * 16 + gid;
+            const int row1 = row0 + 8;
 #pragma unroll
-        for (int ni = 0; ni < NT; ++ni) {
-            const int token0   = n0 + wn * WN + ni * 8 + 2 * lid;
-            const int token1   = token0 + 1;
-            const float* value = accum[mi][ni];
-            if constexpr (FullTokens) {
-                output_tile.store(row0, token0, value[0]);
-                output_tile.store(row0, token1, value[1]);
-                output_tile.store(row1, token0, value[2]);
-                output_tile.store(row1, token1, value[3]);
-            } else {
-                if (token0 < tokens) {
+            for (int ni = 0; ni < NT; ++ni) {
+                const int token0   = n0 + wn * WN + ni * 8 + 2 * lid;
+                const int token1   = token0 + 1;
+                const float* value = accum[mi][ni];
+                if constexpr (FullTokens) {
                     output_tile.store(row0, token0, value[0]);
-                    output_tile.store(row1, token0, value[2]);
-                }
-                if (token1 < tokens) {
                     output_tile.store(row0, token1, value[1]);
+                    output_tile.store(row1, token0, value[2]);
                     output_tile.store(row1, token1, value[3]);
+                } else {
+                    if (token0 < tokens) {
+                        output_tile.store(row0, token0, value[0]);
+                        output_tile.store(row1, token0, value[2]);
+                    }
+                    if (token1 < tokens) {
+                        output_tile.store(row0, token1, value[1]);
+                        output_tile.store(row1, token1, value[3]);
+                    }
                 }
             }
         }

@@ -1,0 +1,331 @@
+"""Dexter-1 (Steelman Labs' cursor-control policy) from its release folder.
+
+Dexter-1 is a Qwen3.5 0.8B vision-language backbone whose prefix is one forward pass: the task
+prompt, the screen, a magnified crop around the cursor, the cursor history and four head tokens.
+Small heads read the final hidden states as a pointer position, a gesture and a task status; the
+model generates no tokens. The release runs the backbone in BF16, so the artifact's matrices are
+BF16 and nothing the release computes with is lost. Norms, biases, the position table and the heads
+are FP32.
+
+Two matrices are stored in the row order the engine's fused kernels read:
+
+  * `attention/query` and `attention/gate` are the halves of each head's `q_proj` rows;
+  * `mlp/gate_up` alternates 8 rows of `gate_proj` with the same 8 rows of `up_proj`, so one
+    16-row tensor-core tile holds both factors of its SwiGLU products.
+
+    python -m tools.convert --model dexter-1-0.8b --recipe dexter_bf16 --out dexter-1-0.8b.ninfer
+
+The folder is the release's: `pretrained_model/` (the policy's config and weights), `processor/`
+(the backbone's config and tokenizer) and `model_settings.json`.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import torch
+
+from .methods import cast_direct
+from .model import Model, Parameter
+from .resources import token_domain
+from .sources.logical import LogicalSource, select_rows
+from .sources.safetensors import SafetensorsSource, tensor_source
+
+ARCHITECTURES = ("DexterPolicy",)
+BACKBONE = "Qwen3_5ForConditionalGeneration"
+_VLM = "model.vlm_with_expert.vlm.model."
+# Rows of each factor in one m16 tensor-core tile of mlp/gate_up.
+GATE_UP_ROWS = 8
+
+
+def is_dexter(root: Path) -> bool:
+    root = Path(root)
+    return all((root / name).is_file() for name in (
+        "pretrained_model/config.json", "processor/config.json", "model_settings.json"))
+
+
+def _read(path: Path) -> dict:
+    value = json.loads(path.read_text())
+    if not isinstance(value, dict):
+        raise ValueError(f"{path}: expected a JSON object")
+    return value
+
+
+def _require(source: dict, label: str, expected: dict) -> None:
+    for key, value in expected.items():
+        if source.get(key) != value:
+            raise ValueError(f"{label}: {key} is {source.get(key)!r}; Dexter-1 uses {value!r}")
+
+
+def _positive(source: dict, label: str, *keys: str) -> dict:
+    result = {}
+    for key in keys:
+        value = source.get(key)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"{label}: {key} must be a positive integer")
+        result[key] = value
+    return result
+
+
+def text_config(backbone: dict) -> dict:
+    """The language model's geometry, normalised for src/models/dexter."""
+
+    if backbone.get("architectures") != [BACKBONE]:
+        raise ValueError(f"Dexter-1's backbone is {BACKBONE}")
+    text = backbone["text_config"]
+    _require(text, "text_config", {
+        "attention_bias": False, "attn_output_gate": True, "hidden_act": "silu",
+        "linear_conv_kernel_dim": 4, "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+        "mlp_only_layers": []})
+    rope = text["rope_parameters"]
+    _require(rope, "rope_parameters", {"rope_type": "default", "mrope_interleaved": True})
+    out = {"architectures": list(ARCHITECTURES), "model_type": "dexter"}
+    out |= _positive(text, "text_config", "hidden_size", "intermediate_size", "vocab_size",
+                     "num_hidden_layers", "num_attention_heads", "num_key_value_heads", "head_dim",
+                     "linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim",
+                     "linear_value_head_dim", "linear_conv_kernel_dim")
+    layers = text["layer_types"]
+    if len(layers) != out["num_hidden_layers"] or any(
+            kind not in ("linear_attention", "full_attention") for kind in layers):
+        raise ValueError("layer_types must name every layer")
+    out["layer_types"] = list(layers)
+    if out["num_attention_heads"] % out["num_key_value_heads"]:
+        raise ValueError("query heads must be a multiple of the key/value heads")
+    if out["intermediate_size"] % GATE_UP_ROWS:
+        raise ValueError(f"intermediate_size must be a multiple of {GATE_UP_ROWS}")
+    out["rms_norm_eps"] = float(text["rms_norm_eps"])
+    out["rope_theta"] = float(rope["rope_theta"])
+    out["partial_rotary_factor"] = float(rope["partial_rotary_factor"])
+    out["mrope_section"] = [int(v) for v in rope["mrope_section"]]
+    for key in ("vision_start_token_id", "vision_end_token_id"):
+        out |= _positive(backbone, "processor/config.json", key)
+    return out
+
+
+def vision_config(backbone: dict, processor: dict) -> dict:
+    vision = backbone["vision_config"]
+    _require(vision, "vision_config", {
+        "deepstack_visual_indexes": [], "hidden_act": "gelu_pytorch_tanh", "in_channels": 3})
+    out = _positive(vision, "vision_config", "depth", "hidden_size", "intermediate_size",
+                    "num_heads", "num_position_embeddings", "out_hidden_size", "patch_size",
+                    "spatial_merge_size", "temporal_patch_size")
+    out["in_channels"] = 3
+    out["image_mean"] = [float(v) for v in processor["image_mean"]]
+    out["image_std"] = [float(v) for v in processor["image_std"]]
+    out["min_pixels"] = int(processor["size"]["shortest_edge"])
+    side = int(round(out["num_position_embeddings"] ** 0.5))
+    if side * side != out["num_position_embeddings"]:
+        raise ValueError("vision_config: the position table must be square")
+    return out
+
+
+def policy_config(policy: dict, settings: dict, statistics: dict) -> dict:
+    """The fields of the policy the engine executes; the rest must have Dexter-1's values."""
+
+    label = "pretrained_model/config.json"
+    _require(policy, label, {
+        "resize_imgs_with_padding": None, "max_lm_image_tokens": None, "enable_pointer_head": True,
+        "pointer_global_first": True, "enable_intent_token": True, "history_stride": 1,
+        "coordinate_space": "pixels", "action_expert": "step", "prefix_layout": 2,
+        "history_pos_embed": True, "include_instruction_age": False, "action_dim": 5,
+        "vlm_backbone": "qwen3_5", "enable_task_status_head": True})
+    out = _positive(policy, label, "chunk_size", "fovea_crop_px", "fovea_render_px",
+                    "pointer_head_hidden_size", "status_token_count", "shared_action_token_count",
+                    "action_offset", "control_hz", "click_hold_ms", "n_history_cursor_states",
+                    "input_frame_stride_ms", "action_dim", "max_image_pixels",
+                    "tokenizer_max_length")
+    out["pixel_mean_xy"] = [float(v) for v in policy["pixel_mean_xy"]]
+    out["pixel_scale_px"] = float(policy["pixel_scale_px"])
+    for name, values in statistics.items():
+        if any(value != 0.5 for value in values):
+            raise ValueError(f"{name}: Dexter-1 normalizes states and actions by mean and std 0.5")
+    play, status = settings["play"], settings["step_status"]
+    out["name"] = str(settings["name"])
+    out["play"] = {key: float(play[key]) for key in (
+        "button_threshold", "cursor_deadzone", "scroll_threshold", "scroll_gain")}
+    out["combine"] = settings["combine"]
+    out["step_status"] = {key: float(status[key]) for key in (
+        "complete_threshold", "impossible_threshold")}
+    return out
+
+
+def interleaved_rows(first: LogicalSource, second: LogicalSource, block: int) -> LogicalSource:
+    """`block` rows of `first`, the same rows of `second`, then the next `block` rows of each."""
+
+    if len(first.shape) != 2 or first.shape != second.shape or first.shape[0] % block:
+        raise ValueError("interleaving needs two equal matrices of whole row blocks")
+    n, k = first.shape
+
+    def read(begin: int, end: int) -> torch.Tensor:
+        parts, cursor = [], begin
+        while cursor < end:
+            row = cursor // k
+            group, within = divmod(row, block)
+            stop = min(end, (group + 1) * block * k)
+            base = (group // 2 * block + within) * k + cursor % k
+            parts.append((first if group % 2 == 0 else second).values(base, base + stop - cursor))
+            cursor = stop
+        return torch.cat(parts) if parts else first.values(0, 0)
+
+    return LogicalSource((2 * n, k), f"interleave{block}({first.label}, {second.label})", read)
+
+
+def columns_of(source: LogicalSource, first: int, last: int) -> LogicalSource:
+    rows, columns = source.shape
+    return LogicalSource(
+        (rows, last - first), f"columns[{first}:{last}]({source.label})",
+        lambda begin, end: source.values().reshape(rows, columns)[:, first:last]
+        .reshape(-1)[begin:end])
+
+
+def _resources(root: Path, backbone: dict, vocab: int):
+    folder = root / "processor"
+    payloads = {
+        "tokenizer.json": (folder / "tokenizer.json").read_bytes(),
+        "tokenizer_config.json": (folder / "tokenizer_config.json").read_bytes(),
+        # The engine's tokenizer takes its stop tokens from this file; Dexter generates none.
+        "generation_config.json": json.dumps(
+            {"eos_token_id": backbone["text_config"]["eos_token_id"]}).encode() + b"\n",
+    }
+    count, special = token_domain(json.loads(payloads["tokenizer.json"]),
+                                  json.loads(payloads["tokenizer_config.json"]), vocab)
+    references = {role: f"resource/text/{role}" for role in payloads}
+    return references, {references[role]: data for role, data in payloads.items()}, count, special
+
+
+def build_model(root: Path, store: SafetensorsSource, statistics: SafetensorsSource) -> Model:
+    root = Path(root)
+    backbone = _read(root / "processor/config.json")
+    text = text_config(backbone)
+    vision = vision_config(backbone, _read(root / "processor/preprocessor_config.json"))
+    values = {name: statistics.read_flat(name, 0, statistics.describe(name).shape[0]).tolist()
+              for name in ("observation.state.mean", "observation.state.std",
+                           "action.mean", "action.std")}
+    text["policy"] = policy = policy_config(
+        _read(root / "pretrained_model/config.json"), _read(root / "model_settings.json"), values)
+    if vision["out_hidden_size"] != text["hidden_size"]:
+        raise ValueError("the vision tower's output width differs from the language model's")
+    references, payloads, count, special = _resources(root, backbone, text["vocab_size"])
+    model = Model({"text": {"config": text, "resources": references},
+                   "vision": {"config": vision, "target": "text"}},
+                  resources=payloads, token_count=count, special_token_ids=special)
+
+    def add(name, tensor, shape, fmt="bf16", source_shape=None):
+        source = tensor if isinstance(tensor, LogicalSource) else tensor_source(
+            store, tensor, shape, source_shape=source_shape)
+        model.add(Parameter(name, shape, source, direct_format=fmt))
+
+    def affine(name, tensor, rows, columns, fmt="bf16", source_shape=None):
+        add(name, tensor + ".weight", (rows, columns), fmt, source_shape)
+        add(name + "_bias", tensor + ".bias", (rows,), "fp32")
+
+    h, inner = text["hidden_size"], text["intermediate_size"]
+    language = _VLM + "language_model."
+    add("text/token_embedding", language + "embed_tokens.weight", (text["vocab_size"], h))
+    add("text/final_norm", language + "norm.weight", (h,), "fp32")
+    heads, kv_heads, d = (text["num_attention_heads"], text["num_key_value_heads"],
+                          text["head_dim"])
+    keys, gdn_values, gd = (text["linear_num_key_heads"], text["linear_num_value_heads"],
+                            text["linear_key_head_dim"])
+    qkv = (2 * keys + gdn_values) * gd
+    for i, kind in enumerate(text["layer_types"]):
+        s, p = f"{language}layers.{i}.", f"text/layers/{i}/"
+        add(p + "input_norm", s + "input_layernorm.weight", (h,), "fp32")
+        add(p + "mlp_norm", s + "post_attention_layernorm.weight", (h,), "fp32")
+        if kind == "linear_attention":
+            g, a = p + "gdn/", s + "linear_attn."
+            add(g + "qkv", a + "in_proj_qkv.weight", (qkv, h))
+            add(g + "z", a + "in_proj_z.weight", (gdn_values * gd, h))
+            add(g + "a", a + "in_proj_a.weight", (gdn_values, h))
+            add(g + "b", a + "in_proj_b.weight", (gdn_values, h))
+            add(g + "a_log", a + "A_log", (gdn_values,), "fp32")
+            add(g + "dt_bias", a + "dt_bias", (gdn_values,), "fp32")
+            taps = text["linear_conv_kernel_dim"]
+            kernel = tensor_source(store, a + "conv1d.weight", (qkv, taps),
+                                   source_shape=(qkv, 1, taps))
+            add(g + "convolution", LogicalSource(
+                (taps, qkv), f"taps({kernel.label})",
+                lambda begin, end, kernel=kernel, taps=taps:
+                    kernel.values().reshape(-1, taps).T.reshape(-1)[begin:end]), (taps, qkv))
+            add(g + "norm", a + "norm.weight", (gd,), "fp32")
+            add(g + "output", a + "out_proj.weight", (h, gdn_values * gd))
+        else:
+            g, a = p + "attention/", s + "self_attn."
+            both = tensor_source(store, a + "q_proj.weight", (2 * heads * d, h))
+            for role, half in (("query", 0), ("gate", 1)):
+                add(g + role, select_rows(both, tuple(
+                    ((2 * head + half) * d, (2 * head + half + 1) * d) for head in range(heads))),
+                    (heads * d, h))
+            add(g + "key", a + "k_proj.weight", (kv_heads * d, h))
+            add(g + "value", a + "v_proj.weight", (kv_heads * d, h))
+            add(g + "query_norm", a + "q_norm.weight", (d,), "fp32")
+            add(g + "key_norm", a + "k_norm.weight", (d,), "fp32")
+            add(g + "output", a + "o_proj.weight", (h, heads * d))
+        add(p + "mlp/gate_up", interleaved_rows(
+            tensor_source(store, s + "mlp.gate_proj.weight", (inner, h)),
+            tensor_source(store, s + "mlp.up_proj.weight", (inner, h)), GATE_UP_ROWS),
+            (2 * inner, h))
+        add(p + "mlp/down", s + "mlp.down_proj.weight", (h, inner))
+
+    w, mlp = vision["hidden_size"], vision["intermediate_size"]
+    patch, temporal, merge = (vision["patch_size"], vision["temporal_patch_size"],
+                              vision["spatial_merge_size"])
+    visual = _VLM + "visual."
+    affine("vision/patch_embedding", visual + "patch_embed.proj", w, 3 * temporal * patch * patch,
+           source_shape=(w, 3, temporal, patch, patch))
+    add("vision/position_embedding", visual + "pos_embed.weight",
+        (vision["num_position_embeddings"], w), "fp32")
+    for i in range(vision["depth"]):
+        s, p = f"{visual}blocks.{i}.", f"vision/blocks/{i}/"
+        for norm in ("norm1", "norm2"):
+            add(p + norm, s + norm + ".weight", (w,), "fp32")
+            add(p + norm + "_bias", s + norm + ".bias", (w,), "fp32")
+        affine(p + "attention/qkv", s + "attn.qkv", 3 * w, w)
+        affine(p + "attention/output", s + "attn.proj", w, w)
+        affine(p + "mlp/up", s + "mlp.linear_fc1", mlp, w)
+        affine(p + "mlp/down", s + "mlp.linear_fc2", w, mlp)
+    merged = w * merge * merge
+    add("vision/merger/norm", visual + "merger.norm.weight", (w,), "fp32")
+    add("vision/merger/norm_bias", visual + "merger.norm.bias", (w,), "fp32")
+    affine("vision/merger/up", visual + "merger.linear_fc1", merged, merged)
+    affine("vision/merger/down", visual + "merger.linear_fc2", h, merged)
+
+    pointer = policy["pointer_head_hidden_size"]
+    head_tokens = policy["status_token_count"] + policy["shared_action_token_count"]
+    shared = policy["shared_action_token_count"] * h
+    add("text/policy/head_tokens", "model.head_tokens.weight", (head_tokens, h), "fp32")
+    for name, tensor, rows, columns in (
+            ("state_projection", "model.state_proj", h, policy["action_dim"]),
+            ("pointer_query", "model.pointer_head.query", pointer, shared),
+            ("pointer_prompt_query", "model.pointer_head.prompt_query", pointer, h),
+            ("gesture", "model.step_expert.projection", 7, shared),
+            ("status", "model.task_status_head.projection", 3,
+             policy["status_token_count"] * h)):
+        affine("text/policy/" + name, tensor, rows, columns, "fp32")
+    # The key reads a token's hidden state and, in its last two columns, the token's position.
+    key = tensor_source(store, "model.pointer_head.key.weight", (pointer, h + 2))
+    add("text/policy/pointer_key", columns_of(key, 0, h), (pointer, h), "fp32")
+    add("text/policy/pointer_key_position", columns_of(key, h, h + 2), (pointer, 2), "fp32")
+    add("text/policy/pointer_key_bias", "model.pointer_head.key.bias", (pointer,), "fp32")
+    return model
+
+
+def dexter_bf16(model, recipe, sources):
+    """BF16 matrices, FP32 norms, biases, position table and heads; one parent per projection."""
+
+    if model.config.get("architectures") != list(ARCHITECTURES):
+        raise ValueError("the dexter_bf16 recipe requires a Dexter-1 release folder")
+    for name, parameter in model.parameters.items():
+        recipe.assign(name, format=parameter.direct_format, method=cast_direct,
+                      source=parameter.source)
+    for i, kind in enumerate(model.config["layer_types"]):
+        p = f"text/layers/{i}/"
+        if kind == "linear_attention":
+            recipe.group([p + "gdn/qkv", p + "gdn/z"])
+            recipe.group([p + "gdn/a", p + "gdn/b"])
+        else:
+            recipe.group([p + "attention/" + role for role in ("query", "gate", "key", "value")])
+
+
+RECIPES = {"dexter_bf16": dexter_bf16}
