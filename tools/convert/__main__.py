@@ -297,22 +297,26 @@ def main(argv=None):
     overrides = _pairs(args.resource, "resource")
     with ExitStack() as stack:
         if args.model.is_dir() and is_dexter(args.model):
-            if paths or overrides or args.layers or args.proposal or args.components:
+            if set(paths) - {"channels"} or overrides or args.layers or args.proposal or \
+                    args.components:
                 raise ValueError("Dexter-1 converts whole from its release folder: --model FOLDER "
-                                 "--recipe dexter_bf16")
+                                 "--recipe dexter_bf16, or dexter_int8 with --source channels=FILE")
             weights = args.model / "pretrained_model"
             base = stack.enter_context(SafetensorsSource(weights / "model.safetensors"))
             statistics = stack.enter_context(SafetensorsSource(
                 weights / "policy_preprocessor_step_5_normalizer_processor.safetensors"))
-            model = build_dexter(args.model, base, statistics)
+            sources = {"base": base} | {name: stack.enter_context(SafetensorsSource(path))
+                                        for name, path in paths.items()}
+            model = build_dexter(args.model, base, statistics, sources.get("channels"))
             recipe = Recipe(model)
-            _function(args.recipe)(model, recipe, {"base": base})
+            _function(args.recipe)(model, recipe, sources)
             if args.override:
-                _function(args.override)(model, recipe, {"base": base})
+                _function(args.override)(model, recipe, sources)
             report = convert(
                 model, recipe, args.out, name=args.name,
                 provenance={"converter": "ninfer-v3", "recipe": args.recipe,
-                            "sources": {"base": {"path": str(args.model)}}},
+                            "sources": {"base": {"path": str(args.model)}} |
+                            {name: {"path": str(path)} for name, path in paths.items()}},
                 device=args.device, rows_per_chunk=args.rows_per_chunk,
                 max_file_bytes=args.max_file_bytes,
                 progress=lambda index, total, job: print(

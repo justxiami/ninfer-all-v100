@@ -22,28 +22,51 @@ constexpr int kAttentionLayers = g::kLayers / 4;
 constexpr int kKvWidth         = g::kKvHeads * g::kHeadDim;
 constexpr int kHistoryRows     = g::kConvTaps - 1;
 constexpr std::size_t kStateFloats = std::size_t(g::kGdnDim) * g::kGdnDim * g::kGdnHeads;
+// The answer is read from a prefix's last tokens, so an INT8 model's mixers read and write at least
+// the last 65 as fine codes (kernels::Int8Rows): the prefix's last two tiles. Fine codes in the MLPs
+// would not bring the answers closer to FP32.
+constexpr int kFineRows = 2 * k::kTile;
 
 template <class T, class Allocator>
 T* take(Allocator& from, std::size_t count) {
     return static_cast<T*>(from.alloc_bytes(count * sizeof(T)).data);
 }
 
+// Rows a tower's matrix multiplies, in the matrices' kind; INT8 ones are fine from `fine_from` on.
+template <class Allocator>
+k::Rows take_rows(Allocator& from, std::size_t count, int width, bool int8, int fine_from = -1) {
+    k::Rows rows;
+    if (int8) {
+        if (fine_from >= 0) {
+            rows.int8.fine      = take<std::int8_t>(from, std::size_t(kFineRows) * width);
+            rows.int8.fine_from = fine_from;
+        }
+        rows.int8.code  = take<std::int8_t>(from, count * width);
+        rows.int8.scale = take<float>(from, count * (width / k::kGroup));
+    } else {
+        rows.bf16 = take<Half>(from, count * width);
+    }
+    return rows;
+}
+
 // The transient buffers, each described once for the real arena and for its dry run.
 struct VisionBuffers {
     uchar4 *resized, *crop;
-    Half *patches, *normed, *qkv, *attended, *up, *merged_up;
+    Half *patches, *qkv, *merged, *merged_up;
+    k::Rows normed, attended, up;
     float *residual, *embeddings;
 
     template <class A>
-    VisionBuffers(A& a, int rows, int crop_side, int render_side) {
+    VisionBuffers(A& a, int rows, int crop_side, int render_side, bool int8) {
         const std::size_t n = std::size_t(rows), d = g::kVisionDim;
         resized    = take<uchar4>(a, std::size_t(render_side) * crop_side);
         crop       = take<uchar4>(a, std::size_t(render_side) * render_side);
         patches    = take<Half>(a, n * g::kPatchValues);
-        normed     = take<Half>(a, n * d);
+        normed     = take_rows(a, n, g::kVisionDim, int8);
         qkv        = take<Half>(a, n * 3 * d);
-        attended   = take<Half>(a, n * d);
-        up         = take<Half>(a, n * g::kVisionWidth);
+        attended   = take_rows(a, n, g::kVisionDim, int8);
+        up         = take_rows(a, n, g::kVisionWidth, int8);
+        merged     = qkv; // the last block has read it
         merged_up  = take<Half>(a, n / 4 * g::kMerged);
         residual   = take<float>(a, n * d);
         embeddings = take<float>(a, n / 4 * g::kHidden);
@@ -51,28 +74,31 @@ struct VisionBuffers {
 };
 
 struct TextBuffers {
-    Half *normed, *mixed, *q, *k, *v, *recurrent, *product, *query, *gate, *attended, *up;
+    Half *mixed, *q, *k, *v, *recurrent, *query, *gate;
+    k::Rows normed, mlp_normed; // one memory, the second without fine codes
+    k::Rows product, up;        // `product`: what a mixer's output matrix reads
     float *g_gate, *beta;
     float* last_states;
 
     template <class A>
-    TextBuffers(A& a, int rows) {
+    TextBuffers(A& a, int rows, bool int8) {
         const std::size_t n = std::size_t(rows);
-        normed      = take<Half>(a, n * g::kHidden);
+        const int fine      = std::max(0, rows - kFineRows);
+        normed      = take_rows(a, n, g::kHidden, int8, fine);
+        mlp_normed  = {normed.bf16, {normed.int8.code, normed.int8.scale}};
         mixed       = take<Half>(a, n * kernels::kGdnWidth);
         q           = take<Half>(a, n * g::kGdnInner);
         k           = take<Half>(a, n * g::kGdnInner);
         v           = take<Half>(a, n * g::kGdnInner);
         recurrent   = take<Half>(a, n * g::kGdnInner);
-        product     = take<Half>(a, n * g::kGdnInner);
-        up          = take<Half>(a, n * g::kWidth);
+        product     = take_rows(a, n, g::kGdnInner, int8, fine);
+        up          = take_rows(a, n, g::kWidth, int8);
         g_gate      = take<float>(a, n * g::kGdnHeads);
         beta        = take<float>(a, n * g::kGdnHeads);
         last_states = take<float>(a, kStateFloats);
         // The two kinds of layers take turns.
-        query    = q;
-        gate     = k;
-        attended = recurrent;
+        query = q;
+        gate  = k;
     }
 };
 
@@ -259,7 +285,8 @@ void Executor::reserve(SessionCache& s, int tokens) {
         const auto scope = dry.scope();
         (void)VisionBuffers(dry, (capture.fovea_begin() + k::tiled(capture.fovea_patches()) + 255) /
                                      256 * 256,
-                            int(policy.fovea_crop), int(policy.fovea_render));
+                            int(policy.fovea_crop), int(policy.fovea_render),
+                            model_.weights().int8);
     }
     {
         const auto scope = dry.scope();
@@ -269,7 +296,7 @@ void Executor::reserve(SessionCache& s, int tokens) {
         (void)take<float2>(dry, std::size_t(count) * g::kRotaryDim / 2);
         {
             const auto layers = dry.scope();
-            (void)TextBuffers(dry, count);
+            (void)TextBuffers(dry, count, model_.weights().int8);
             (void)dry.alloc_bytes(ops::gated_delta_net_workspace_capacity_bytes(
                 g::kGdnHeads, g::kGdnHeads, true, k::kTile, count));
         }
@@ -310,7 +337,7 @@ void Executor::encode_images(SessionCache& s, const HistoryWindow& window, const
 
     const auto scope = workspace_->scope();
     VisionBuffers b(*workspace_, (rows + 255) / 256 * 256, int(policy.fovea_crop),
-                    int(policy.fovea_render));
+                    int(policy.fovea_render), w.int8);
     window.newest->wait(on);
     if (screen) {
         window.earlier->wait(on);
@@ -334,26 +361,27 @@ void Executor::encode_images(SessionCache& s, const HistoryWindow& window, const
     if (screen) { clear(first, k::tiled(first)); }
     if (fovea) { clear(second_begin + second, rows); }
 
-    k::embed_patches(b.patches, w.patch_embedding.weight, w.patch_embedding.bias, positions,
+    k::embed_patches(b.patches, w.patch_embedding.weight.bf16, w.patch_embedding.bias, positions,
                      b.residual, rows, on);
     constexpr int d = g::kVisionDim;
     for (const auto& block : w.blocks) {
         k::vision_norm(b.residual, block.norm1.weight, block.norm1.bias, b.normed, rows, on);
         k::vision_qkv(b.normed, block.qkv.weight, block.qkv.bias, rotation, b.qkv, rows, on);
         if (screen && fovea) {
-            k::vision_attention(b.qkv, first, second_begin, second, b.attended, on);
+            k::vision_attention(b.qkv, first, second_begin, second, b.attended, rows, on);
         } else {
-            k::vision_attention(b.qkv, screen ? first : second, 0, 0, b.attended, on);
+            k::vision_attention(b.qkv, screen ? first : second, 0, 0, b.attended, rows, on);
         }
         add_product(b.attended, block.output.weight, block.output.bias, b.residual, d, d, rows);
         k::vision_norm(b.residual, block.norm2.weight, block.norm2.bias, b.normed, rows, on);
-        k::vision_mlp_up(b.normed, block.up.weight, block.up.bias, b.up, rows, on);
+        k::vision_mlp_up(b.normed, block.up.weight, block.up.bias, block.down_balance, b.up, rows,
+                         on);
         add_product(b.up, block.down.weight, block.down.bias, b.residual, d, g::kVisionWidth, rows);
     }
-    k::vision_norm(b.residual, w.merger_norm.weight, w.merger_norm.bias, b.normed, rows, on);
-    k::merger_up(b.normed, w.merger_up.weight, w.merger_up.bias, b.merged_up, rows / 4, on);
-    k::merger_down(b.merged_up, w.merger_down.weight, w.merger_down.bias, b.embeddings, rows / 4,
-                   on);
+    k::vision_norm(b.residual, w.merger_norm.weight, w.merger_norm.bias, {b.merged, {}}, rows, on);
+    k::merger_up(b.merged, w.merger_up.weight.bf16, w.merger_up.bias, b.merged_up, rows / 4, on);
+    k::merger_down(b.merged_up, w.merger_down.weight.bf16, w.merger_down.bias, b.embeddings,
+                   rows / 4, on);
     const auto keep = [&](float* to, int begin, int patches) {
         CUDA_CHECK(cudaMemcpyAsync(to, b.embeddings + std::size_t(begin / 4) * g::kHidden,
                                    std::size_t(patches / 4) * g::kHidden * sizeof(float),
@@ -363,9 +391,10 @@ void Executor::encode_images(SessionCache& s, const HistoryWindow& window, const
     if (fovea) { keep(s.fovea_, second_begin, second); }
 }
 
-void Executor::add_product(const Half* x, const Half* weight, const float* bias, float* residual,
-                           int outputs, int inputs, int rows) {
-    if (!products_.add(x, weight, bias, residual, outputs, inputs, rows, device_.stream)) {
+void Executor::add_product(const k::Rows& x, const Matrix& weight, const float* bias,
+                           float* residual, int outputs, int inputs, int rows) {
+    if (weight.bf16 == nullptr || !products_.add(x.bf16, weight.bf16, bias, residual, outputs,
+                                                 inputs, rows, device_.stream)) {
         k::add_product(x, weight, bias, residual, outputs, inputs, rows, device_.stream);
     }
 }
@@ -377,7 +406,7 @@ void Executor::run_layers(SessionCache& s, const Plan& plan, float* residual,
     const int rows        = plan.end - plan.start;
     const float eps       = config.rms_norm_eps;
     const auto scope      = workspace_->scope();
-    TextBuffers b(*workspace_, rows);
+    TextBuffers b(*workspace_, rows, model_.weights().int8);
     const float scale = 1.0f / std::sqrt(float(g::kGdnDim));
     int gdn = 0, attention = 0;
     for (int i = 0; i < g::kLayers; ++i) {
@@ -390,17 +419,18 @@ void Executor::run_layers(SessionCache& s, const Plan& plan, float* residual,
                                s.value_ + at, rows, on);
             k::attention_rotate(b.query, s.key_ + at, w.query_norm, w.key_norm, eps, rotation, rows,
                                 on);
-            k::causal_attention(b.query, s.key_ + layer, s.value_ + layer, b.gate, b.attended,
-                                plan.start, rows, on);
-            add_product(b.attended, w.attention_output, nullptr, residual, g::kHidden, g::kGdnInner,
+            k::causal_attention(b.query, s.key_ + layer, s.value_ + layer, b.gate, w.output_balance,
+                                b.product, plan.start, rows, on);
+            add_product(b.product, w.attention_output, nullptr, residual, g::kHidden, g::kGdnInner,
                         rows);
         } else {
             const std::size_t state   = std::size_t(gdn) * kStateFloats;
             const std::size_t history = std::size_t(gdn) * kHistoryRows * k::kGdnWidth;
             ++gdn;
             const auto* resumed = plan.resume < 0 ? nullptr : &s.snapshot_[std::size_t(plan.resume)];
-            if (!products_.multiply(b.normed, w.gdn_input, b.mixed, k::kGdnWidth, g::kHidden, rows,
-                                    on)) {
+            if (w.gdn_input.bf16 == nullptr ||
+                !products_.multiply(b.normed.bf16, w.gdn_input.bf16, b.mixed, k::kGdnWidth,
+                                    g::kHidden, rows, on)) {
                 k::gdn_input(b.normed, w.gdn_input, b.mixed, rows, on);
             }
             k::gdn_gates(b.mixed, w.a_log, w.dt_bias, b.g_gate, b.beta, rows, on);
@@ -437,11 +467,12 @@ void Executor::run_layers(SessionCache& s, const Plan& plan, float* residual,
                                            cudaMemcpyDeviceToDevice, on));
             }
             run(rows, b.last_states);
-            k::gdn_output(b.recurrent, b.mixed, w.gdn_norm, eps, b.product, rows, on);
+            k::gdn_output(b.recurrent, b.mixed, w.gdn_norm, eps, w.output_balance, b.product, rows,
+                          on);
             add_product(b.product, w.gdn_output, nullptr, residual, g::kHidden, g::kGdnInner, rows);
         }
-        k::text_norm(residual, w.mlp_norm, eps, b.normed, rows, on);
-        k::swiglu_up(b.normed, w.gate_up, b.up, rows, on);
+        k::text_norm(residual, w.mlp_norm, eps, b.mlp_normed, rows, on);
+        k::swiglu_up(b.mlp_normed, w.gate_up, b.up, rows, on);
         add_product(b.up, w.down, nullptr, residual, g::kHidden, g::kWidth, rows);
     }
 }
@@ -494,9 +525,12 @@ StepReadout Executor::step(SessionCache& s, const HistoryWindow& window,
     if (new_fovea) { common = std::min(common, layout.fovea_begin); }
     Plan plan;
     plan.end = k::tiled(tokens);
+    // A snapshot serves passes that run every token after it as this one does.
+    const int last_snapshot = std::max(0, plan.end - kFineRows);
     for (int slot = 0; slot < int(s.snapshot_.size()); ++slot) {
         auto& snapshot = s.snapshot_[std::size_t(slot)];
-        if (snapshot.tokens > common || snapshot.tokens < layout.prompt_tokens) {
+        if (snapshot.tokens > std::min(common, last_snapshot) ||
+            snapshot.tokens < layout.prompt_tokens) {
             snapshot.tokens = 0;
         }
         if (snapshot.tokens > plan.start) {
@@ -509,7 +543,7 @@ StepReadout Executor::step(SessionCache& s, const HistoryWindow& window,
     const bool still = reuse && (!new_screen || screen_key[0] == screen_key[1]);
     const auto keep  = [&](int slot, int end, bool wanted) {
         const int at = end / k::kTile * k::kTile;
-        if (wanted && at > plan.start && at >= layout.prompt_tokens && at < tokens &&
+        if (wanted && at > plan.start && at >= layout.prompt_tokens && at <= last_snapshot &&
             (plan.stops.empty() || plan.stops.back().tokens < at)) {
             plan.stops.push_back({at, slot});
         }

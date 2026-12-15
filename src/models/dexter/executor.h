@@ -93,7 +93,7 @@ private:
     void encode_images(SessionCache& session, const HistoryWindow& window, const FoveaBox& box,
                        bool screen, bool fovea);
     // residual += x * weight + bias, through the library where it is faster.
-    void add_product(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* bias,
+    void add_product(const kernels::Rows& x, const Matrix& weight, const float* bias,
                      float* residual, int outputs, int inputs, int rows);
     void run_layers(SessionCache& session, const Plan& plan, float* residual,
                     const float2* rotation);

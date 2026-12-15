@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <string>
 
 namespace ninfer::models::dexter {
@@ -12,20 +13,43 @@ constexpr std::array<std::uint8_t, 64> kNaturalOrder = {
     41, 34, 27, 20, 13, 6,  7,  14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23,
     30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63};
 
-constexpr int kLookBits = 10;
+constexpr int kLookBits = 11;
+
+// A decoded code: value << 16 | places to advance << 8 | kWrites | bits. An end of block advances
+// past every place, so one test ends a block however it ends.
+using Code                       = std::uint32_t;
+constexpr Code kWrites           = 1 << 7;
+constexpr int kEndOfBlock        = 128;
+constexpr int kPlaces            = 64 + kEndOfBlock;
+constexpr auto kPlaceAfter       = [] { // by the place after a coefficient
+    std::array<std::uint8_t, kPlaces> out{};
+    for (int i = 0; i < 64; ++i) { out[i + 1] = kNaturalOrder[i]; }
+    return out;
+}();
+
+Code make_code(int value, int advance, bool writes, int bits) {
+    return Code(value) << 16 | Code(advance) << 8 | (writes ? kWrites : 0) | Code(bits);
+}
 
 struct HuffmanTable {
     bool present = false;
     std::array<std::int32_t, 18> max_code{}; // left-aligned to 16 bits; 17 ends the search
     std::array<std::int32_t, 17> offset{};
     std::array<std::uint8_t, 256> symbols{};
-    // By the next kLookBits bits: symbol << 8 | code length, 0 when the code is longer.
-    std::array<std::uint16_t, 1 << kLookBits> look{};
-    // AC codes whose extra bits also lie in those bits: value << 16 | run << 8 | total length.
-    std::array<std::int32_t, 1 << kLookBits> whole{};
+    // By the next kLookBits bits, when they hold a code with its extra bits; otherwise 0.
+    std::array<Code, 1 << kLookBits> look{};
 };
 
 int extend(int bits, int size) { return bits < (1 << (size - 1)) ? bits - (1 << size) + 1 : bits; }
+
+// What a symbol of `length` bits means; `extra(size)` returns the size bits after it.
+template <class Extra>
+Code interpret(int symbol, int length, bool ac, Extra&& extra) {
+    const int run = ac ? symbol >> 4 : 0, size = ac ? symbol & 15 : symbol;
+    if (size) { return make_code(extend(extra(size), size), run + 1, true, length + size); }
+    if (!ac) { return make_code(0, 0, false, length); }
+    return make_code(0, run == 15 ? 16 : kEndOfBlock, false, length);
+}
 
 void build(HuffmanTable& table, std::span<const std::uint8_t, 16> counts,
            std::span<const std::uint8_t> symbols, bool ac) {
@@ -36,10 +60,14 @@ void build(HuffmanTable& table, std::span<const std::uint8_t, 16> counts,
         table.offset[length] = index - code;
         for (int i = 0; i < counts[length - 1]; ++i, ++code, ++index) {
             if (code >= (1 << length)) { throw JpegError("a JPEG Huffman table is not a prefix code"); }
-            if (length > kLookBits) { continue; }
+            const int symbol = symbols[index];
+            const int free = kLookBits - length - (ac ? symbol & 15 : symbol);
+            if (free < 0) { continue; }
             const int first = code << (kLookBits - length), span = 1 << (kLookBits - length);
             for (int k = first; k < first + span; ++k) {
-                table.look[k] = static_cast<std::uint16_t>(symbols[index] << 8 | length);
+                table.look[k] = interpret(symbol, length, ac, [&](int size) {
+                    return (k >> free) & ((1 << size) - 1);
+                });
             }
         }
         table.max_code[length] = code << (16 - length);
@@ -47,116 +75,125 @@ void build(HuffmanTable& table, std::span<const std::uint8_t, 16> counts,
     }
     table.max_code[17] = 1 << 30;
     table.present      = true;
-    if (!ac) { return; }
-    for (int bits = 0; bits < (1 << kLookBits); ++bits) {
-        const int length = table.look[bits] & 255, symbol = table.look[bits] >> 8;
-        const int run = symbol >> 4, size = symbol & 15;
-        if (!length || !size || length + size > kLookBits) { continue; }
-        const int extra = (bits >> (kLookBits - length - size)) & ((1 << size) - 1);
-        table.whole[bits] = extend(extra, size) * 65536 + (run << 8 | (length + size));
-    }
 }
 
-class BitReader {
+// A scan's entropy-coded bytes without the zeros stuffed after each 0xFF, one segment at a time:
+// a restart marker ends a segment.
+class ScanBytes {
 public:
-    BitReader(const std::uint8_t* at, const std::uint8_t* end) : at_(at), end_(end) {}
+    ScanBytes(const std::uint8_t* at, const std::uint8_t* end)
+        : at_(at), end_(end),
+          bytes_(std::make_unique_for_overwrite<std::uint8_t[]>(std::size_t(end - at) + kZeros)) {}
 
-    // At least 48 bits afterwards; zeros once the data ends at a marker.
-    void fill() {
-        if (count_ > 48) { return; }
-        if (end_ - at_ >= 8) {
-            std::uint64_t next;
-            std::memcpy(&next, at_, 8);
-            const std::uint64_t inverted = ~next;
-            if (!((inverted - 0x0101010101010101ULL) & next & 0x8080808080808080ULL)) { // no 0xFF
-                const int bytes = (64 - count_) >> 3;
-                std::uint64_t big = 0;
-                for (int i = 0; i < 8; ++i) { big = big << 8 | at_[i]; }
-                bits_ |= big >> count_;
-                at_ += bytes;
-                count_ += bytes * 8;
-                // The bits of a byte only partly taken belong to the next fill.
-                if (count_ < 64) { bits_ &= ~std::uint64_t{0} << (64 - count_); }
-                return;
+    static constexpr std::size_t kZeros = 8; // after a segment's last byte
+
+    [[nodiscard]] std::span<const std::uint8_t> next_segment() {
+        if (finished_) { throw JpegError("a JPEG restart marker is missing"); }
+        std::uint8_t* out = bytes_.get();
+        const auto copy   = [&](const std::uint8_t* to) {
+            std::memcpy(out, at_, std::size_t(to - at_));
+            out += to - at_;
+        };
+        for (;;) {
+            const auto* mark =
+                static_cast<const std::uint8_t*>(std::memchr(at_, 0xFF, std::size_t(end_ - at_)));
+            if (!mark || mark + 1 == end_) {
+                copy(mark ? mark : end_);
+                at_       = end_;
+                finished_ = true;
+                break;
             }
-        }
-        while (count_ <= 56) {
-            std::uint64_t byte = 0;
-            if (at_ < end_) {
-                if (*at_ != 0xFF) {
-                    byte = *at_++;
-                } else if (at_ + 1 < end_ && at_[1] == 0) {
-                    byte = 0xFF;
-                    at_ += 2;
-                } else {
-                    ++missing_;
-                }
+            if (mark[1] == 0) {
+                copy(mark + 1);
+                at_ = mark + 2;
+                continue;
+            }
+            copy(mark);
+            at_ = mark;
+            if (mark[1] == 0xFF) {
+                ++at_; // a fill byte
+                continue;
+            }
+            if (mark[1] >= 0xD0 && mark[1] <= 0xD7) {
+                at_ += 2;
             } else {
-                ++missing_;
+                finished_ = true;
             }
-            bits_ |= byte << (56 - count_);
-            count_ += 8;
+            break;
         }
+        std::memset(out, 0, kZeros);
+        return {bytes_.get(), out};
     }
 
-    [[nodiscard]] int peek(int n) const { return static_cast<int>(bits_ >> (64 - n)); }
-    void skip(int n) {
-        bits_ <<= n;
-        count_ -= n;
-    }
-    int take(int n) {
-        const int value = peek(n);
-        skip(n);
-        return value;
-    }
-    // Whether the decoded codes used bits past the data.
-    [[nodiscard]] bool overrun() const { return missing_ * 8 > count_; }
-
-    // Moves past an RSTn marker.
-    void restart() {
-        while (at_ + 1 < end_ && !(at_[0] == 0xFF && at_[1] >= 0xD0 && at_[1] <= 0xD7)) {
-            if (at_[0] == 0xFF && at_[1] != 0 && at_[1] != 0xFF) {
-                throw JpegError("a JPEG restart marker is missing");
-            }
-            ++at_;
-        }
-        if (at_ + 1 >= end_) { throw JpegError("a JPEG restart marker is missing"); }
-        at_ += 2;
-        bits_    = 0;
-        count_   = 0;
-        missing_ = 0;
-    }
-
-    // The next marker after the scan's data.
-    [[nodiscard]] const std::uint8_t* marker() const {
-        const std::uint8_t* p = at_ >= end_ ? end_ : at_;
-        while (p + 1 < end_ && !(p[0] == 0xFF && p[1] != 0 && p[1] != 0xFF &&
-                                 !(p[1] >= 0xD0 && p[1] <= 0xD7))) {
-            ++p;
-        }
-        return p + 1 < end_ ? p : end_;
+    // The marker after the scan, or the end of the data.
+    [[nodiscard]] const std::uint8_t* marker() {
+        while (!finished_) { (void)next_segment(); }
+        return at_;
     }
 
 private:
     const std::uint8_t* at_;
     const std::uint8_t* end_;
-    std::uint64_t bits_ = 0;
-    int count_ = 0, missing_ = 0;
+    std::unique_ptr<std::uint8_t[]> bytes_;
+    bool finished_ = false;
 };
 
-int symbol(BitReader& bits, const HuffmanTable& table) {
-    const int look = table.look[bits.peek(kLookBits)];
-    if (look) {
-        bits.skip(look & 255);
-        return look >> 8;
+// Reads a segment's bits, then zeros.
+class BitReader {
+public:
+    explicit BitReader(std::span<const std::uint8_t> bytes)
+        : at_(bytes.data()), end_(bytes.data() + bytes.size()) {
+        fill();
     }
+
+    // At least 56 bits afterwards.
+    void fill() {
+        std::uint64_t next = 0;
+        for (int i = 0; i < 8; ++i) { next = next << 8 | at_[i]; }
+        bits_ |= next >> count_;
+        at_ += (63 - count_) >> 3;
+        count_ |= 56;
+        if (at_ > end_) [[unlikely]] {
+            past_ += at_ - end_;
+            at_ = end_;
+        }
+    }
+    [[nodiscard]] int peek(int n) const { return static_cast<int>(bits_ >> (64 - n)); }
+    void skip(int n) {
+        bits_ <<= n;
+        count_ -= n;
+    }
+    // Whether the decoded codes used bits past the data.
+    [[nodiscard]] bool overrun() const { return past_ * 8 > count_; }
+
+private:
+    const std::uint8_t* at_;
+    const std::uint8_t* end_;
+    std::uint64_t bits_  = 0;
+    std::ptrdiff_t past_ = 0;
+    int count_           = 0;
+};
+
+// A code that the table of kLookBits does not hold.
+[[gnu::noinline]] Code long_code(const BitReader& bits, const HuffmanTable& table, bool ac) {
     const int next = bits.peek(16);
-    int length     = kLookBits + 1;
+    int length     = 1;
     while (next >= table.max_code[length]) { ++length; }
     if (length > 16) { throw JpegError("a JPEG Huffman code is invalid"); }
-    const int index = (next >> (16 - length)) + table.offset[length];
-    bits.skip(length);
-    return table.symbols[index & 255];
+    const int symbol = table.symbols[((next >> (16 - length)) + table.offset[length]) & 255];
+    if ((ac ? symbol & 15 : symbol) > (ac ? 10 : 11)) {
+        throw JpegError("a JPEG coefficient is invalid");
+    }
+    return interpret(symbol, length, ac, [&](int size) {
+        return bits.peek(length + size) & ((1 << size) - 1);
+    });
+}
+
+Code next_code(BitReader& bits, const HuffmanTable& table, bool ac) {
+    Code code = table.look[bits.peek(kLookBits)];
+    if (!code) [[unlikely]] { code = long_code(bits, table, ac); }
+    bits.skip(code & (kWrites - 1));
+    return code;
 }
 
 // Walks the marker segments from `at`: `visit(marker, payload)` returns false to stop.
@@ -317,37 +354,28 @@ std::uint32_t decode_jpeg_coefficients(std::span<const std::uint8_t> bytes,
     std::array<bool, 3> seen{};
     JpegCoefficient* out = coefficients.data();
 
-    const auto decode_block = [&](BitReader& bits, const HuffmanTable& dc, const HuffmanTable& ac,
-                                  int& previous, std::uint32_t& block) {
-        JpegCoefficient* const first = out;
+    // Returns the place after the block's last coefficient. A block's two longest codes fit the
+    // 56 bits of one fill.
+    const auto decode_block = [](BitReader& bits, const HuffmanTable& dc, const HuffmanTable& ac,
+                                 int& previous, JpegCoefficient* out) {
         bits.fill();
-        const int size = symbol(bits, dc);
-        if (size > 11) { throw JpegError("a JPEG coefficient is invalid"); }
-        if (size) { previous += extend(bits.take(size), size); }
+        previous += static_cast<std::int32_t>(next_code(bits, dc, false)) >> 16;
         // Coefficients keep 16 bits, as libjpeg's.
-        if (static_cast<std::int16_t>(previous)) { *out++ = std::uint32_t(previous) << 16; }
-        for (int k = 1; k < 64;) {
+        *out = std::uint32_t(previous) << 16;
+        out += *out != 0;
+        for (int k = 1;;) {
+            const Code code = next_code(bits, ac, true);
+            k += int(code >> 8 & 255);
+            *out = (code & 0xFFFF0000u) | kPlaceAfter[k];
+            out += (code & kWrites) != 0;
+            if (k >= 64) {
+                if (k > 64 && k <= kEndOfBlock) {
+                    throw JpegError("a JPEG block has too many coefficients");
+                }
+                return out;
+            }
             bits.fill();
-            if (const std::int32_t whole = ac.whole[bits.peek(kLookBits)]) {
-                k += (whole >> 8) & 255;
-                bits.skip(whole & 255);
-                if (k > 63) { throw JpegError("a JPEG block has too many coefficients"); }
-                *out++ = (std::uint32_t(whole) & 0xFFFF0000u) | kNaturalOrder[k++];
-                continue;
-            }
-            const int code = symbol(bits, ac), run = code >> 4, bits_size = code & 15;
-            if (!bits_size) {
-                if (run != 15) { break; } // end of block
-                k += 16;
-                continue;
-            }
-            k += run;
-            if (k > 63) { throw JpegError("a JPEG block has too many coefficients"); }
-            const int value = extend(bits.take(bits_size), bits_size);
-            *out++          = std::uint32_t(value) << 16 | kNaturalOrder[k++];
         }
-        block = std::uint32_t(first - coefficients.data()) << kJpegCountBits |
-                std::uint32_t(out - first);
     };
 
     const auto decode_scan = [&](std::span<const std::uint8_t> data,
@@ -373,7 +401,9 @@ std::uint32_t decode_jpeg_coefficients(std::span<const std::uint8_t> bytes,
             seen[index] = true;
             parts[i]    = {index, &tables.dc[dc], &tables.ac[ac]};
         }
-        BitReader bits(begin, bytes.data() + bytes.size());
+        ScanBytes segments(begin, bytes.data() + bytes.size());
+        BitReader bits(segments.next_segment());
+        JpegCoefficient* write = out;
         const bool single = count == 1;
         const auto& only  = header.component[parts[0].component];
         const int mcus_w  = single ? div_up(only.width, 8) : div_up(header.width, 8 * header.h_max);
@@ -382,7 +412,7 @@ std::uint32_t decode_jpeg_coefficients(std::span<const std::uint8_t> bytes,
         for (int my = 0; my < mcus_h; ++my) {
             for (int mx = 0; mx < mcus_w; ++mx) {
                 if (tables.restart_interval && until_restart-- == 0) {
-                    bits.restart();
+                    bits = BitReader(segments.next_segment());
                     for (auto& part : parts) { part.previous = 0; }
                     until_restart = tables.restart_interval - 1;
                 }
@@ -393,14 +423,19 @@ std::uint32_t decode_jpeg_coefficients(std::span<const std::uint8_t> bytes,
                     std::uint32_t at = c.first_block + std::uint32_t(my * v * c.blocks_w + mx * h);
                     for (int y = 0; y < v; ++y, at += c.blocks_w) {
                         for (int x = 0; x < h; ++x) {
-                            decode_block(bits, *part.dc, *part.ac, part.previous, blocks[at + x]);
+                            JpegCoefficient* const first = write;
+                            write = decode_block(bits, *part.dc, *part.ac, part.previous, first);
+                            blocks[at + x] =
+                                std::uint32_t(first - coefficients.data()) << kJpegCountBits |
+                                std::uint32_t(write - first);
                         }
                     }
                 }
             }
             if (bits.overrun()) { throw JpegError("a JPEG ends inside its scan"); }
         }
-        return bits.marker();
+        out = write;
+        return segments.marker();
     };
 
     std::size_t at = 2;

@@ -7,8 +7,8 @@ dexter-server. Two loads, both over one connection as the release's client uses 
     stamp stays on the 30 Hz grid);
   * paced: 30 observations a second with a frame each, every fourth asks (the release's schedule).
 
-Each runs over changing frames, where a step reads a new screen and a new cursor crop, and over one
-still frame under a still cursor.
+Each runs over new screens (every frame differs and the cursor moves), over one screen with a moving
+cursor (a step reads a new crop around the cursor only), and over one screen with a resting cursor.
 
     python run_dexter_latency.py --url ws://127.0.0.1:8000/ws --frames DIR
 
@@ -29,6 +29,7 @@ PROTOCOL_VERSION = 106
 CAPTURE_HZ = 30
 REQUEST_STRIDE = 4
 SESSION = "latency"
+SCREENS = ("new screens", "moving cursor", "resting cursor")
 
 
 def jpeg_size(data: bytes) -> tuple[int, int]:
@@ -107,17 +108,22 @@ def cursor(step: int, moving: bool) -> list[float]:
     return [x, y, 0.0, 0.0, 0.0] if moving else [0.5, 0.5, 0.0, 0.0, 0.0]
 
 
-def back_to_back(client: Client, frames: list[bytes], steps: int, moving: bool):
+def capture_at(frames: list[bytes], screens: str, index: int) -> tuple[bytes, list[float]]:
+    frame = frames[index % len(frames)] if screens == "new screens" else frames[0]
+    return frame, cursor(index, screens != "resting cursor")
+
+
+def back_to_back(client: Client, frames: list[bytes], steps: int, screens: str):
     for step in range(steps):
+        frame, state = capture_at(frames, screens, step)
         sent = time.perf_counter()
-        client.observe(frames[step % len(frames)] if moving else frames[0], cursor(step, moving),
-                       True)
+        client.observe(frame, state, True)
         while (message := client.receive())["type"] != "actions":
             pass
         yield (time.perf_counter() - sent) * 1e3, message["inference_ms"]
 
 
-def paced(client: Client, frames: list[bytes], steps: int, moving: bool):
+def paced(client: Client, frames: list[bytes], steps: int, screens: str):
     sent, answers = {}, {}
     due = time.perf_counter()
     for capture in range(steps * REQUEST_STRIDE):
@@ -129,10 +135,10 @@ def paced(client: Client, frames: list[bytes], steps: int, moving: bool):
             if message["type"] == "actions":
                 answers[message["read_frame_id"]] = (time.perf_counter(), message["inference_ms"])
         asks = capture % REQUEST_STRIDE == 0
+        frame, state = capture_at(frames, screens, capture)
         if asks:
             sent[client.frame_id] = time.perf_counter()
-        client.observe(frames[capture % len(frames)] if moving else frames[0],
-                       cursor(capture, moving), asks)
+        client.observe(frame, state, asks)
         due += 1 / CAPTURE_HZ
     while max(answers, default=-1) < max(sent):
         message = client.receive()
@@ -141,6 +147,9 @@ def paced(client: Client, frames: list[bytes], steps: int, moving: bool):
     for frame_id, (arrived, inference) in answers.items():
         if frame_id in sent:
             yield (arrived - sent[frame_id]) * 1e3, inference
+
+
+LOADS = {"back_to_back": back_to_back, "paced": paced}
 
 
 def summary(samples: list[tuple[float, float]], warm: int) -> dict:
@@ -161,17 +170,19 @@ def main() -> None:
     parser.add_argument("--key-file", type=Path)
     parser.add_argument("--steps", type=int, default=150)
     parser.add_argument("--warm", type=int, default=20)
+    parser.add_argument("--screens", choices=SCREENS, nargs="+", default=SCREENS)
+    parser.add_argument("--loads", choices=tuple(LOADS), nargs="+", default=tuple(LOADS))
     args = parser.parse_args()
     size, frames = read_frames(args.frames)
     key = args.key_file.read_text().strip() if args.key_file else None
     client = Client(args.url, key, size, frames[0])
     report = {"size": f"{size[0]}x{size[1]}", "frames": len(frames)}
-    for load in (back_to_back, paced):
-        for moving in (True, False):
+    for load in (LOADS[name] for name in args.loads):
+        for screens in args.screens:
             client.begin()
-            samples = list(load(client, frames, args.steps, moving))
+            samples = list(load(client, frames, args.steps, screens))
             client.end()
-            name = f"{load.__name__}, {'changing' if moving else 'still'}"
+            name = f"{load.__name__}, {screens}"
             report[name] = summary(samples, args.warm)
             print(f"{name}: {report[name]}", flush=True)
     print(json.dumps(report))

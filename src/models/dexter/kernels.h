@@ -1,15 +1,18 @@
 #pragma once
 
 // Dexter-1's device kernels. Activations are contiguous rows, one per token or patch; matrices are
-// BF16 [outputs][inputs]. The residual streams, norms, rotations, heads and recurrent states are
-// FP32. A product writes whole tiles of kTile rows: callers round their token counts up to it and
-// own the rows past the end.
+// [outputs][inputs]. The towers' matrices are BF16 or INT8, all of them alike, and so are the rows
+// they multiply; the residual streams, norms, rotations, heads and recurrent states are FP32. A
+// product writes whole tiles of kTile rows: callers round their token counts up to it and own the
+// rows past the end.
 
 #include "models/dexter/config.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <climits>
 #include <cstdint>
 
 namespace ninfer::models::dexter::kernels {
@@ -17,6 +20,32 @@ namespace ninfer::models::dexter::kernels {
 inline constexpr int kTile = 64;
 
 [[nodiscard]] constexpr int tiled(int rows) { return (rows + kTile - 1) / kTile * kTile; }
+
+// INT8 operands: a value is its code times the scale of its group of kGroup inputs.
+inline constexpr int kGroup = 64;
+
+struct Int8Matrix {
+    const std::int8_t* code = nullptr; // [outputs][inputs]
+    const __half* scale     = nullptr; // [outputs][inputs / kGroup]
+};
+struct Int8Rows {
+    std::int8_t* code = nullptr; // [rows][inputs]
+    float* scale      = nullptr; // [inputs / kGroup][rows]
+    // Rows from `fine_from` on, a multiple of kTile, also keep what their codes' rounding left, in
+    // steps of a code's 1 / kFineSteps: [rows - fine_from][inputs].
+    std::int8_t* fine = nullptr;
+    int fine_from     = INT_MAX;
+};
+inline constexpr int kFineSteps = 254;
+// Either kind; the other's pointers are null.
+struct Matrix {
+    const __nv_bfloat16* bf16 = nullptr;
+    Int8Matrix int8;
+};
+struct Rows {
+    __nv_bfloat16* bf16 = nullptr;
+    Int8Rows int8;
+};
 
 // ---- pixels ------------------------------------------------------------------------------------
 
@@ -63,8 +92,8 @@ void patchify(const uchar4* earlier, const uchar4* newest, int rows, int cols,
 
 // residual += x * weight + bias: the projections [1024][2048] and [1024][3584] without a bias,
 // [768][768] and [768][3072] with one.
-void add_product(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* bias,
-                 float* residual, int outputs, int inputs, int count, cudaStream_t stream);
+void add_product(const Rows& x, const Matrix& weight, const float* bias, float* residual,
+                 int outputs, int inputs, int count, cudaStream_t stream);
 
 // ---- vision ------------------------------------------------------------------------------------
 
@@ -78,16 +107,19 @@ void mix_positions(const float* table, const PositionMix* mix, int patches, floa
 
 void embed_patches(const __nv_bfloat16* patches, const __nv_bfloat16* weight, const float* bias,
                    const float* positions, float* residual, int count, cudaStream_t stream);
-void vision_norm(const float* residual, const float* weight, const float* bias, __nv_bfloat16* out,
+void vision_norm(const float* residual, const float* weight, const float* bias, const Rows& out,
                  int count, cudaStream_t stream);
 // q, k and v [count][3][12][64]; q and k rotated by `rotation` [count][32] (cos, sin).
-void vision_qkv(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* bias,
-                const float2* rotation, __nv_bfloat16* qkv, int count, cudaStream_t stream);
-// Patches attend within their own span: [0, first) and [second_begin, second_begin + second).
+void vision_qkv(const Rows& x, const Matrix& weight, const float* bias, const float2* rotation,
+                __nv_bfloat16* qkv, int count, cudaStream_t stream);
+// Patches attend within their own span: [0, first) and [second_begin, second_begin + second), all
+// of them below `count`.
 void vision_attention(const __nv_bfloat16* qkv, int first, int second_begin, int second,
-                      __nv_bfloat16* out, cudaStream_t stream);
-void vision_mlp_up(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* bias,
-                   __nv_bfloat16* out, int count, cudaStream_t stream);
+                      const Rows& out, int count, cudaStream_t stream);
+// INT8 outputs are multiplied by `balance` (null for BF16), as are the two below: the matrix that
+// reads them holds its columns divided by it.
+void vision_mlp_up(const Rows& x, const Matrix& weight, const float* bias, const float* balance,
+                   const Rows& out, int count, cudaStream_t stream);
 void merger_up(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* bias,
                __nv_bfloat16* out, int count, cudaStream_t stream);
 void merger_down(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* bias, float* out,
@@ -121,18 +153,18 @@ struct RotaryAxes {
 void rotary_table(const int3* positions, const RotaryAxes& axes, float2* rotation, int count,
                   cudaStream_t stream);
 
-void text_norm(const float* residual, const float* weight, float eps, __nv_bfloat16* out, int count,
+void text_norm(const float* residual, const float* weight, float eps, const Rows& out, int count,
                cudaStream_t stream);
 void final_norm(const float* residual, const float* weight, float eps, float* out, int count,
                 cudaStream_t stream);
-void swiglu_up(const __nv_bfloat16* x, const __nv_bfloat16* weight, __nv_bfloat16* out, int count,
+void swiglu_up(const Rows& x, const Matrix& weight, const Rows& out, int count,
                cudaStream_t stream);
 
 // A recurrent layer's projections in one product, [count][kGdnWidth]: q, k and v before their
-// convolution (6144), z (2048), the gates a and b (16 each) and zeros up to a tile of rows.
-inline constexpr int kGdnWidth = 4 * geometry::kGdnInner + kTile;
-void gdn_input(const __nv_bfloat16* x, const __nv_bfloat16* weight, __nv_bfloat16* mixed,
-               int count, cudaStream_t stream);
+// convolution (6144), z (2048), the gates a and b (16 each) and zeros up to two tiles of rows.
+inline constexpr int kGdnWidth = 4 * geometry::kGdnInner + 2 * kTile;
+void gdn_input(const Rows& x, const Matrix& weight, __nv_bfloat16* mixed, int count,
+               cudaStream_t stream);
 // g = -exp(a_log) * softplus(a + dt_bias), beta = sigmoid(b); [count][16] each.
 void gdn_gates(const __nv_bfloat16* mixed, const float* a_log, const float* dt_bias, float* g,
                float* beta, int count, cudaStream_t stream);
@@ -143,10 +175,10 @@ void gdn_convolution(const __nv_bfloat16* mixed, const __nv_bfloat16* before,
                      __nv_bfloat16* v, int count, cudaStream_t stream);
 // rms-norm of each head's 128 values, times silu(z).
 void gdn_output(const __nv_bfloat16* x, const __nv_bfloat16* mixed, const float* weight, float eps,
-                __nv_bfloat16* out, int count, cudaStream_t stream);
+                const float* balance, const Rows& out, int count, cudaStream_t stream);
 
 // [query 2048 | gate 2048 | key 512 | value 512]; the gate leaves as its sigmoid.
-void attention_input(const __nv_bfloat16* x, const __nv_bfloat16* weight, __nv_bfloat16* query,
+void attention_input(const Rows& x, const Matrix& weight, __nv_bfloat16* query,
                      __nv_bfloat16* gate, __nv_bfloat16* key, __nv_bfloat16* value, int count,
                      cudaStream_t stream);
 // rms-norm and rotation of q [count][8][256] and k [count][2][256], in place.
@@ -156,8 +188,8 @@ void attention_rotate(__nv_bfloat16* query, __nv_bfloat16* key, const float* que
 // Queries [first, first + count) attend to keys [0, own position]; `key` and `value` start at
 // token 0, `query`, `gate` and `out` at token `first`, a multiple of kTile.
 void causal_attention(const __nv_bfloat16* query, const __nv_bfloat16* key,
-                      const __nv_bfloat16* value, const __nv_bfloat16* gate, __nv_bfloat16* out,
-                      int first, int count, cudaStream_t stream);
+                      const __nv_bfloat16* value, const __nv_bfloat16* gate, const float* balance,
+                      const Rows& out, int first, int count, cudaStream_t stream);
 
 // ---- heads -------------------------------------------------------------------------------------
 

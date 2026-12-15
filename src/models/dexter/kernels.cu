@@ -1,6 +1,7 @@
 #include "models/dexter/kernels.h"
 
 #include "core/device_launch.h"
+#include "models/dexter/int8_product.cuh"
 #include "models/dexter/pixels.h"
 #include "ops/common/device_tier.h"
 #include "ops/common/f32_tile_gemm.cuh"
@@ -272,15 +273,17 @@ struct PatchResidual {
     }
 };
 
+__device__ __forceinline__ float gelu_tanh(float x) {
+    // 0.5 x (1 + tanh(sqrt(2 / pi) (x + 0.044715 x^3)))
+    return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
+}
+
 struct GeluTanh {
     __nv_bfloat16* out;
     const float* bias;
     int width;
     __device__ __forceinline__ void operator()(int row, int token, float value) const {
-        const float x = value + bias[row];
-        // 0.5 x (1 + tanh(sqrt(2 / pi) (x + 0.044715 x^3)))
-        const float y = 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
-        out[std::size_t(token) * width + row] = __float2bfloat16_rn(y);
+        out[std::size_t(token) * width + row] = __float2bfloat16_rn(gelu_tanh(value + bias[row]));
     }
 };
 
@@ -396,6 +399,137 @@ struct VisionQkv {
     __device__ __forceinline__ Tile tile(int) const { return {out, bias, rotation}; }
 };
 
+// What an INT8 product makes of its outputs (int8_product.cuh).
+
+// Four BF16 values of a row.
+__device__ __forceinline__ void store_bf16(__nv_bfloat16* at, const float (&y)[4]) {
+    ops::store_vec(at, make_uint2(ops::pack_bf16x2(y[0], y[1]), ops::pack_bf16x2(y[2], y[3])));
+}
+
+// The rows of an INT8 activation, which groups of sixteen lanes write (encode_group).
+struct EncodeRows {
+    Int8Rows out;
+    int width, rows;
+    __device__ __forceinline__ void operator()(int row, int at, const float (&y)[4],
+                                               int lane) const {
+        encode_group(out, width, rows, row, at, y, lane);
+    }
+};
+
+struct Int8Sum {
+    static constexpr int kOutputsPerValue = 1;
+    float* residual;
+    const float* bias; // or null
+    int columns;
+    __device__ __forceinline__ void operator()(const float* row, int first, int token, int chunk,
+                                               int) const {
+        const int at   = first + chunk * 4;
+        float* to      = residual + std::size_t(token) * columns + at;
+        const float4 a = ops::load_vec<float4>(to), b = ops::load_vec<float4>(row + chunk * 4);
+        float4 y       = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+        if (bias != nullptr) {
+            const float4 c = ops::load_vec<float4>(bias + at);
+            y              = make_float4(y.x + c.x, y.y + c.y, y.z + c.z, y.w + c.w);
+        }
+        ops::store_vec(to, y);
+    }
+};
+
+struct Int8Plain {
+    static constexpr int kOutputsPerValue = 1;
+    __nv_bfloat16* out;
+    int columns;
+    __device__ __forceinline__ void operator()(const float* row, int first, int token, int chunk,
+                                               int) const {
+        const float4 a   = ops::load_vec<float4>(row + chunk * 4);
+        const float y[4] = {a.x, a.y, a.z, a.w};
+        store_bf16(out + std::size_t(token) * columns + first + chunk * 4, y);
+    }
+};
+
+struct Int8AttentionInput {
+    static constexpr int kOutputsPerValue = 1;
+    __nv_bfloat16 *query, *gate, *key, *value;
+    __device__ __forceinline__ void operator()(const float* row, int first, int token, int chunk,
+                                               int) const {
+        constexpr int wide = g::kHeads * g::kHeadDim, narrow = g::kKvHeads * g::kHeadDim;
+        const float4 a      = ops::load_vec<float4>(row + chunk * 4);
+        float y[4]          = {a.x, a.y, a.z, a.w};
+        const int at        = first + chunk * 4;
+        const std::size_t t = token;
+        if (at < wide) {
+            store_bf16(query + t * wide + at, y);
+        } else if (at < 2 * wide) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { y[i] = ops::sigmoid(y[i]); }
+            store_bf16(gate + t * wide + at - wide, y);
+        } else if (at < 2 * wide + narrow) {
+            store_bf16(key + t * narrow + at - 2 * wide, y);
+        } else {
+            store_bf16(value + t * narrow + at - 2 * wide - narrow, y);
+        }
+    }
+};
+
+struct Int8VisionQkv {
+    static constexpr int kOutputsPerValue = 1;
+    __nv_bfloat16* out;
+    const float* bias;
+    const float2* rotation;
+    __device__ __forceinline__ void operator()(const float* row, int first, int token, int chunk,
+                                               int) const {
+        constexpr int half = g::kVisionHeadDim / 2; // rows d and d + 32 of a head turn together
+        const int at   = chunk * 4, other = at ^ half, d = at & (half - 1);
+        const float4 a = ops::load_vec<float4>(row + at);
+        const float4 c = ops::load_vec<float4>(bias + first + at);
+        float y[4]     = {a.x + c.x, a.y + c.y, a.z + c.z, a.w + c.w};
+        if (first < 2 * g::kVisionDim) {
+            const float4 b    = ops::load_vec<float4>(row + other);
+            const float4 e    = ops::load_vec<float4>(bias + first + other);
+            const float z[4]  = {b.x + e.x, b.y + e.y, b.z + e.z, b.w + e.w};
+            const float2* turn = rotation + std::size_t(token) * half + d;
+            const float4 r = ops::load_vec<float4>(turn), s = ops::load_vec<float4>(turn + 2);
+            const float cosine[4] = {r.x, r.z, s.x, s.z}, sine[4] = {r.y, r.w, s.y, s.w};
+            const bool low = at == (at & ~half);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                y[i] = y[i] * cosine[i] + (low ? -z[i] : z[i]) * sine[i];
+            }
+        }
+        store_bf16(out + std::size_t(token) * 3 * g::kVisionDim + first + at, y);
+    }
+};
+
+struct Int8GeluTanh {
+    static constexpr int kOutputsPerValue = 1;
+    EncodeRows out;
+    const float* bias;
+    const float* balance;
+    __device__ __forceinline__ void operator()(const float* row, int first, int token, int chunk,
+                                               int lane) const {
+        const int at   = first + chunk * 4;
+        const float4 a = ops::load_vec<float4>(row + chunk * 4);
+        const float4 b = ops::load_vec<float4>(bias + at), c = ops::load_vec<float4>(balance + at);
+        const float y[4] = {gelu_tanh(a.x + b.x) * c.x, gelu_tanh(a.y + b.y) * c.y,
+                            gelu_tanh(a.z + b.z) * c.z, gelu_tanh(a.w + b.w) * c.w};
+        out(token, at, y, lane);
+    }
+};
+
+// Outputs come in sixteens, eight of the gate and the same eight of the up projection.
+struct Int8SwigluUp {
+    static constexpr int kOutputsPerValue = 2;
+    EncodeRows out;
+    __device__ __forceinline__ void operator()(const float* row, int first, int token, int chunk,
+                                               int lane) const {
+        const int from = (chunk >> 1) * 16 + (chunk & 1) * 4;
+        const float4 a = ops::load_vec<float4>(row + from), b = ops::load_vec<float4>(row + from + 8);
+        const float y[4] = {ops::silu(a.x) * b.x, ops::silu(a.y) * b.y, ops::silu(a.z) * b.z,
+                            ops::silu(a.w) * b.w};
+        out(token, first / 2 + chunk * 4, y, lane);
+    }
+};
+
 // ---- attention ---------------------------------------------------------------------------------
 
 struct Heads { // [tokens][stride], a head's D values together
@@ -404,6 +538,7 @@ struct Heads { // [tokens][stride], a head's D values together
 };
 
 struct StoreHeads {
+    static constexpr bool kEncoded = false;
     __nv_bfloat16* out;
     int stride;
     __device__ __forceinline__ void operator()(int row, int at, float a, float b) const {
@@ -412,6 +547,7 @@ struct StoreHeads {
 };
 
 struct StoreGated {
+    static constexpr bool kEncoded = false;
     __nv_bfloat16* out;
     const __nv_bfloat16* gate;
     int stride;
@@ -419,6 +555,30 @@ struct StoreGated {
         const std::size_t i = std::size_t(row) * stride + at;
         const float2 scale  = ops::bf16x2_bits_to_float2(ops::load_vec<std::uint32_t>(gate + i));
         ops::store_vec(out + i, ops::pack_bf16x2(a * scale.x, b * scale.y));
+    }
+};
+
+// Stores of INT8 rows: `scaled` finishes a value pair, the kernel encodes a head's groups.
+struct EncodeHeads {
+    static constexpr bool kEncoded = true;
+    Int8Rows out;
+    int stride, rows;
+    __device__ __forceinline__ float2 scaled(int, int, float a, float b) const {
+        return make_float2(a, b);
+    }
+};
+
+struct EncodeGated {
+    static constexpr bool kEncoded = true;
+    Int8Rows out;
+    int stride, rows;
+    const __nv_bfloat16* gate;
+    const float* balance;
+    __device__ __forceinline__ float2 scaled(int row, int at, float a, float b) const {
+        const float2 open = ops::bf16x2_bits_to_float2(
+            ops::load_vec<std::uint32_t>(gate + std::size_t(row) * stride + at));
+        const float2 c = ops::load_vec<float2>(balance + at);
+        return make_float2(a * open.x * c.x, b * open.y * c.y);
     }
 };
 
@@ -613,11 +773,66 @@ __global__ void __launch_bounds__(Br * 2, 2)
     const float inverse0 = __frcp_rn(warp_sum<4>(l0, all));
     const float inverse1 = __frcp_rn(warp_sum<4>(l1, all));
     const int row0 = q0 + warp * 16 + gid, row1 = row0 + 8;
+    if constexpr (Store::kEncoded) {
+        // The queries' place in shared memory has been free since the last scores.
+        constexpr int groups = D / kGroup, per_group = kGroup / 8;
+        std::int8_t* const codes = reinterpret_cast<std::int8_t*>(q_s);
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int row = half ? row1 : row0, local = warp * 16 + gid + half * 8;
+            const bool live     = row < q_end;
+            const float inverse = half ? inverse1 : inverse0;
+#pragma unroll
+            for (int group = 0; group < groups; ++group) {
+                float2 y[per_group];
+                float peak = 0;
+#pragma unroll
+                for (int i = 0; i < per_group; ++i) {
+                    const int n = group * per_group + i;
+                    y[i]        = live ? store.scaled(row, q_at + n * 8 + 2 * lid,
+                                                      acc[n][2 * half] * inverse,
+                                                      acc[n][2 * half + 1] * inverse)
+                                       : make_float2(0, 0);
+                    peak        = fmaxf(peak, fmaxf(fabsf(y[i].x), fabsf(y[i].y)));
+                }
+                peak = fmaxf(peak, __shfl_xor_sync(all, peak, 1));
+                peak = fmaxf(peak, __shfl_xor_sync(all, peak, 2));
+                const float steps = peak > 0 ? 127.0f / peak : 0.0f;
+#pragma unroll
+                for (int i = 0; i < per_group; ++i) {
+                    const int at          = group * kGroup + i * 8 + 2 * lid;
+                    const float pair[2]   = {y[i].x, y[i].y};
+                    *reinterpret_cast<std::uint16_t*>(codes + local * D + at) =
+                        static_cast<std::uint16_t>(to_codes(pair, steps));
+                    if (live && row >= store.out.fine_from) {
+                        *reinterpret_cast<std::uint16_t*>(
+                            store.out.fine + std::size_t(row - store.out.fine_from) * store.stride +
+                            q_at + at) = static_cast<std::uint16_t>(to_fine_codes(pair, steps));
+                    }
+                }
+                if (lid == 0 && live) {
+                    store.out.scale[std::size_t(q_at / kGroup + group) * store.rows + row] =
+                        peak * (1.0f / 127.0f);
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = tid; i < Br * (D / 16); i += Threads) {
+            const int row = i / (D / 16), at = (i - row * (D / 16)) * 16;
+            if (q0 + row < q_end) {
+                ops::store_vec(store.out.code + std::size_t(q0 + row) * store.stride + q_at + at,
+                               ops::load_vec<uint4>(codes + row * D + at));
+            }
+        }
+        return;
+    } else {
 #pragma unroll
     for (int n = 0; n < PNt; ++n) {
         const int at = q_at + n * 8 + 2 * lid;
         if (row0 < q_end) { store(row0, at, acc[n][0] * inverse0, acc[n][1] * inverse0); }
         if (row1 < q_end) { store(row1, at, acc[n][2] * inverse1, acc[n][3] * inverse1); }
+    }
     }
 }
 
@@ -630,12 +845,28 @@ __device__ __forceinline__ bool row_of_warp(int count, int& row) {
     return row < count;
 }
 
+// Where a norm's values go, four at a time.
+struct StoreFp32Rows {
+    float* out;
+    int width;
+    __device__ __forceinline__ void operator()(int row, int at, const float (&y)[4], int) const {
+        ops::store_vec(out + std::size_t(row) * width + at, make_float4(y[0], y[1], y[2], y[3]));
+    }
+};
+struct StoreBf16Rows {
+    __nv_bfloat16* out;
+    int width;
+    __device__ __forceinline__ void operator()(int row, int at, const float (&y)[4], int) const {
+        store_bf16(out + std::size_t(row) * width + at, y);
+    }
+};
+
 // A warp takes one row: each thread Width / 32 values in groups of four.
 template <int Width, bool Centred, bool Affine, class Out>
 __global__ void __launch_bounds__(kRowWarps * 32)
     row_norm_kernel(const float* __restrict__ x, const int* __restrict__ rows,
                     const float* __restrict__ weight, const float* __restrict__ bias, float eps,
-                    Out* __restrict__ out, int count) {
+                    Out out, int count) {
     constexpr int groups = Width / 128;
     static_assert(Width % 128 == 0);
     int row;
@@ -661,32 +892,26 @@ __global__ void __launch_bounds__(kRowWarps * 32)
                    value[i].w * value[i].w;
     }
     const float factor = __frsqrt_rn(warp_sum(squares) / float(Width) + eps);
-    Out* to            = out + std::size_t(row) * Width;
 #pragma unroll
     for (int i = 0; i < groups; ++i) {
         const int at = (i * 32 + lane) * 4;
-        float4 y = make_float4(value[i].x * factor, value[i].y * factor, value[i].z * factor,
-                               value[i].w * factor);
+        float y[4]   = {value[i].x * factor, value[i].y * factor, value[i].z * factor,
+                        value[i].w * factor};
         if constexpr (Affine) {
             const float4 w = ops::load_vec<float4>(weight + at);
-            y = make_float4(y.x * w.x, y.y * w.y, y.z * w.z, y.w * w.w);
+            y[0] *= w.x, y[1] *= w.y, y[2] *= w.z, y[3] *= w.w;
             if constexpr (Centred) {
                 const float4 b = ops::load_vec<float4>(bias + at);
-                y = make_float4(y.x + b.x, y.y + b.y, y.z + b.z, y.w + b.w);
+                y[0] += b.x, y[1] += b.y, y[2] += b.z, y[3] += b.w;
             }
         }
-        if constexpr (sizeof(Out) == 2) {
-            ops::store_vec(to + at, make_uint2(ops::pack_bf16x2(y.x, y.y),
-                                               ops::pack_bf16x2(y.z, y.w)));
-        } else {
-            ops::store_vec(to + at, y);
-        }
+        out(row, at, y, lane);
     }
 }
 
 template <int Width, bool Centred, bool Affine, class Out>
 void row_norm(const float* x, const int* rows, const float* weight, const float* bias, float eps,
-              Out* out, int count, cudaStream_t stream) {
+              const Out& out, int count, cudaStream_t stream) {
     if (count <= 0) { return; }
     row_norm_kernel<Width, Centred, Affine, Out>
         <<<blocks_for(count, kRowWarps), kRowWarps * 32, 0, stream>>>(x, rows, weight, bias, eps,
@@ -825,9 +1050,11 @@ __global__ void gdn_gates_kernel(const __nv_bfloat16* __restrict__ mixed,
 }
 
 // A warp takes one head of one token, a thread four values.
+template <class Out>
 __global__ void __launch_bounds__(kRowWarps * 32)
     gdn_output_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ mixed,
-                      const float* __restrict__ weight, float eps, __nv_bfloat16* __restrict__ out) {
+                      const float* __restrict__ weight, float eps,
+                      const float* __restrict__ balance, Out out) {
     const int lane = threadIdx.x & 31, row = blockIdx.x * kRowWarps + (threadIdx.x >> 5);
     const std::size_t at    = std::size_t(row) * g::kGdnDim + lane * 4;
     const __nv_bfloat16* z = mixed + std::size_t(row / g::kGdnHeads) * kGdnWidth +
@@ -842,9 +1069,14 @@ __global__ void __launch_bounds__(kRowWarps * 32)
     const float4 w = ops::load_vec<float4>(weight + lane * 4);
     const float factor = __frsqrt_rn(
         warp_sum(a.x * a.x + a.y * a.y + b.x * b.x + b.y * b.y) / float(g::kGdnDim) + eps);
-    ops::store_vec(out + at,
-                   make_uint2(ops::pack_bf16x2(a.x * factor * w.x * c.x, a.y * factor * w.y * c.y),
-                              ops::pack_bf16x2(b.x * factor * w.z * d.x, b.y * factor * w.w * d.y)));
+    float y[4]     = {a.x * factor * w.x * c.x, a.y * factor * w.y * c.y, b.x * factor * w.z * d.x,
+                      b.y * factor * w.w * d.y};
+    const int token = row / g::kGdnHeads, column = row % g::kGdnHeads * g::kGdnDim + lane * 4;
+    if (balance != nullptr) {
+        const float4 e = ops::load_vec<float4>(balance + column);
+        y[0] *= e.x, y[1] *= e.y, y[2] *= e.z, y[3] *= e.w;
+    }
+    out(token, column, y, lane);
 }
 
 // A warp takes one head of 256 values, a thread eight; the first 64 turn in pairs (i, i + 32),
@@ -992,33 +1224,66 @@ void embed_patches(const __nv_bfloat16* patches, const __nv_bfloat16* weight, co
         patches, weight, Each<PatchResidual>{{residual, bias, positions}}, count, stream);
 }
 
-void vision_norm(const float* residual, const float* weight, const float* bias, __nv_bfloat16* out,
-                 int count, cudaStream_t stream) {
-    row_norm<g::kVisionDim, true, true>(residual, nullptr, weight, bias, 1e-6f, out, count, stream);
+// Calls `launch` with the store of a row's values in `out`'s kind.
+template <class F>
+void with_rows(const Rows& out, int width, int count, F&& launch) {
+    if (out.bf16 != nullptr) {
+        launch(StoreBf16Rows{out.bf16, width});
+    } else {
+        launch(EncodeRows{out.int8, width, tiled(count)});
+    }
 }
 
-void vision_qkv(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* bias,
-                const float2* rotation, __nv_bfloat16* qkv, int count, cudaStream_t stream) {
-    product<3 * g::kVisionDim, g::kVisionDim, VisionQkv, g::kVisionHeadDim>(
-        x, weight, VisionQkv{qkv, bias, rotation}, count, stream);
+void vision_norm(const float* residual, const float* weight, const float* bias, const Rows& out,
+                 int count, cudaStream_t stream) {
+    with_rows(out, g::kVisionDim, count, [&](const auto& store) {
+        row_norm<g::kVisionDim, true, true>(residual, nullptr, weight, bias, 1e-6f, store, count,
+                                            stream);
+    });
+}
+
+void vision_qkv(const Rows& x, const Matrix& weight, const float* bias, const float2* rotation,
+                __nv_bfloat16* qkv, int count, cudaStream_t stream) {
+    constexpr int outputs = 3 * g::kVisionDim;
+    if (weight.bf16 == nullptr) {
+        int8_product<outputs, g::kVisionDim, 128, 2>(
+            x.int8, weight.int8, Int8VisionQkv{qkv, bias, rotation}, count, stream);
+        check_launch("vision input");
+        return;
+    }
+    product<outputs, g::kVisionDim, VisionQkv, g::kVisionHeadDim>(
+        x.bf16, weight.bf16, VisionQkv{qkv, bias, rotation}, count, stream);
 }
 
 void vision_attention(const __nv_bfloat16* qkv, int first, int second_begin, int second,
-                      __nv_bfloat16* out, cudaStream_t stream) {
+                      const Rows& out, int count, cudaStream_t stream) {
     constexpr int d = g::kVisionHeadDim, heads = g::kVisionHeads, row = 3 * g::kVisionDim;
     constexpr int br = 64, bc = 128, shared = (br + 2 * bc) * d * 2;
     const dim3 grid(blocks_for(first, br) + blocks_for(second, br), heads);
-    attention_kernel<d, heads, heads, br, bc, false, StoreHeads><<<grid, br * 2, shared, stream>>>(
-        Heads{qkv, row}, Heads{qkv + g::kVisionDim, row}, Heads{qkv + 2 * g::kVisionDim, row}, 0,
-        first, second_begin, second, StoreHeads{out, g::kVisionDim});
+    const auto launch = [&]<class Store>(const Store& store) {
+        attention_kernel<d, heads, heads, br, bc, false, Store><<<grid, br * 2, shared, stream>>>(
+            Heads{qkv, row}, Heads{qkv + g::kVisionDim, row}, Heads{qkv + 2 * g::kVisionDim, row},
+            0, first, second_begin, second, store);
+    };
+    if (out.bf16 != nullptr) {
+        launch(StoreHeads{out.bf16, g::kVisionDim});
+    } else {
+        launch(EncodeHeads{out.int8, g::kVisionDim, tiled(count)});
+    }
     check_launch("vision attention");
 }
 
-void vision_mlp_up(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* bias,
-                   __nv_bfloat16* out, int count, cudaStream_t stream) {
-    product<g::kVisionWidth, g::kVisionDim>(x, weight,
-                                            Each<GeluTanh>{{out, bias, g::kVisionWidth}}, count,
-                                            stream);
+void vision_mlp_up(const Rows& x, const Matrix& weight, const float* bias, const float* balance,
+                   const Rows& out, int count, cudaStream_t stream) {
+    if (weight.bf16 == nullptr) {
+        int8_product<g::kVisionWidth, g::kVisionDim, 128, 2>(
+            x.int8, weight.int8,
+            Int8GeluTanh{{out.int8, g::kVisionWidth, tiled(count)}, bias, balance}, count, stream);
+        check_launch("vision MLP input");
+        return;
+    }
+    product<g::kVisionWidth, g::kVisionDim>(
+        x.bf16, weight.bf16, Each<GeluTanh>{{out.bf16, bias, g::kVisionWidth}}, count, stream);
 }
 
 void merger_up(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* bias,
@@ -1046,29 +1311,46 @@ void rotary_table(const int3* positions, const RotaryAxes& axes, float2* rotatio
     check_launch("rotary table");
 }
 
-void text_norm(const float* residual, const float* weight, float eps, __nv_bfloat16* out, int count,
+void text_norm(const float* residual, const float* weight, float eps, const Rows& out, int count,
                cudaStream_t stream) {
-    row_norm<g::kHidden, false, true>(residual, nullptr, weight, nullptr, eps, out, count, stream);
+    with_rows(out, g::kHidden, count, [&](const auto& store) {
+        row_norm<g::kHidden, false, true>(residual, nullptr, weight, nullptr, eps, store, count,
+                                          stream);
+    });
 }
 
 void final_norm(const float* residual, const float* weight, float eps, float* out, int count,
                 cudaStream_t stream) {
-    row_norm<g::kHidden, false, true>(residual, nullptr, weight, nullptr, eps, out, count, stream);
+    row_norm<g::kHidden, false, true>(residual, nullptr, weight, nullptr, eps,
+                                      StoreFp32Rows{out, g::kHidden}, count, stream);
 }
 
-void swiglu_up(const __nv_bfloat16* x, const __nv_bfloat16* weight, __nv_bfloat16* out, int count,
+void swiglu_up(const Rows& x, const Matrix& weight, const Rows& out, int count,
                cudaStream_t stream) {
-    product<2 * g::kWidth, g::kHidden>(x, weight, SwigluUp{out}, count, stream);
+    if (weight.bf16 == nullptr) {
+        int8_product<2 * g::kWidth, g::kHidden, 128, 2>(
+            x.int8, weight.int8, Int8SwigluUp{{out.int8, g::kWidth, tiled(count)}}, count, stream);
+        check_launch("MLP input");
+        return;
+    }
+    product<2 * g::kWidth, g::kHidden>(x.bf16, weight.bf16, SwigluUp{out.bf16}, count, stream);
 }
 
-void add_product(const __nv_bfloat16* x, const __nv_bfloat16* weight, const float* bias,
-                 float* residual, int outputs, int inputs, int count, cudaStream_t stream) {
+void add_product(const Rows& x, const Matrix& weight, const float* bias, float* residual,
+                 int outputs, int inputs, int count, cudaStream_t stream) {
     const auto run = [&]<int M, int K, bool Biased>() {
         if (outputs != M || inputs != K || (bias != nullptr) != Biased) { return false; }
-        if constexpr (Biased) {
-            product<M, K>(x, weight, Each<AddResidualBias>{{residual, bias, M}}, count, stream);
+        if (weight.bf16 == nullptr) {
+            // Short tiles make enough blocks of a matrix of few rows.
+            constexpr int rows = K > 3072 ? 64 : 128;
+            int8_product<M, K, rows, 256 / rows>(x.int8, weight.int8, Int8Sum{residual, bias, M},
+                                                 count, stream);
+            check_launch("residual product");
+        } else if constexpr (Biased) {
+            product<M, K>(x.bf16, weight.bf16, Each<AddResidualBias>{{residual, bias, M}}, count,
+                          stream);
         } else {
-            product<M, K>(x, weight, Each<AddResidual>{{residual, M}}, count, stream);
+            product<M, K>(x.bf16, weight.bf16, Each<AddResidual>{{residual, M}}, count, stream);
         }
         return true;
     };
@@ -1081,10 +1363,16 @@ void add_product(const __nv_bfloat16* x, const __nv_bfloat16* weight, const floa
     }
 }
 
-void gdn_input(const __nv_bfloat16* x, const __nv_bfloat16* weight, __nv_bfloat16* mixed,
-               int count, cudaStream_t stream) {
-    product<kGdnWidth, g::kHidden>(x, weight, Bf16MmaContiguousOutput{mixed, kGdnWidth}, count,
-                                   stream);
+void gdn_input(const Rows& x, const Matrix& weight, __nv_bfloat16* mixed, int count,
+               cudaStream_t stream) {
+    if (weight.bf16 == nullptr) {
+        int8_product<kGdnWidth, g::kHidden, 128, 2>(x.int8, weight.int8,
+                                                    Int8Plain{mixed, kGdnWidth}, count, stream);
+        check_launch("recurrent input");
+        return;
+    }
+    product<kGdnWidth, g::kHidden>(x.bf16, weight.bf16, Bf16MmaContiguousOutput{mixed, kGdnWidth},
+                                   count, stream);
 }
 
 void gdn_gates(const __nv_bfloat16* mixed, const float* a_log, const float* dt_bias, float* g_out,
@@ -1103,18 +1391,27 @@ void gdn_convolution(const __nv_bfloat16* mixed, const __nv_bfloat16* before,
 }
 
 void gdn_output(const __nv_bfloat16* x, const __nv_bfloat16* mixed, const float* weight, float eps,
-                __nv_bfloat16* out, int count, cudaStream_t stream) {
+                const float* balance, const Rows& out, int count, cudaStream_t stream) {
     static_assert(g::kGdnHeads % kRowWarps == 0);
-    gdn_output_kernel<<<count * (g::kGdnHeads / kRowWarps), kRowWarps * 32, 0, stream>>>(
-        x, mixed, weight, eps, out);
+    with_rows(out, g::kGdnInner, count, [&](const auto& store) {
+        gdn_output_kernel<<<count * (g::kGdnHeads / kRowWarps), kRowWarps * 32, 0, stream>>>(
+            x, mixed, weight, eps, balance, store);
+    });
     check_launch("recurrent output");
 }
 
-void attention_input(const __nv_bfloat16* x, const __nv_bfloat16* weight, __nv_bfloat16* query,
+void attention_input(const Rows& x, const Matrix& weight, __nv_bfloat16* query,
                      __nv_bfloat16* gate, __nv_bfloat16* key, __nv_bfloat16* value, int count,
                      cudaStream_t stream) {
-    product<2 * (g::kHeads + g::kKvHeads) * g::kHeadDim, g::kHidden>(
-        x, weight, Each<AttentionInput>{{query, gate, key, value}}, count, stream);
+    constexpr int outputs = 2 * (g::kHeads + g::kKvHeads) * g::kHeadDim;
+    if (weight.bf16 == nullptr) {
+        int8_product<outputs, g::kHidden, 128, 2>(
+            x.int8, weight.int8, Int8AttentionInput{query, gate, key, value}, count, stream);
+        check_launch("attention input");
+        return;
+    }
+    product<outputs, g::kHidden>(x.bf16, weight.bf16,
+                                 Each<AttentionInput>{{query, gate, key, value}}, count, stream);
 }
 
 void attention_rotate(__nv_bfloat16* query, __nv_bfloat16* key, const float* query_norm,
@@ -1126,23 +1423,29 @@ void attention_rotate(__nv_bfloat16* query, __nv_bfloat16* key, const float* que
 }
 
 void causal_attention(const __nv_bfloat16* query, const __nv_bfloat16* key,
-                      const __nv_bfloat16* value, const __nv_bfloat16* gate, __nv_bfloat16* out,
-                      int first, int count, cudaStream_t stream) {
+                      const __nv_bfloat16* value, const __nv_bfloat16* gate, const float* balance,
+                      const Rows& out, int first, int count, cudaStream_t stream) {
     constexpr int d = g::kHeadDim, wide = g::kHeads * d, narrow = g::kKvHeads * d;
-    const auto launch = [&]<int Br, int Bc>() {
-        constexpr auto kernel =
-            attention_kernel<d, g::kHeads, g::kKvHeads, Br, Bc, true, StoreGated>;
-        constexpr int shared = (Br + 2 * Bc) * d * 2;
+    const auto launch = [&]<int Br, int Bc, class Store>(const Store& store) {
+        constexpr auto kernel = attention_kernel<d, g::kHeads, g::kKvHeads, Br, Bc, true, Store>;
+        constexpr int shared  = (Br + 2 * Bc) * d * 2;
         if constexpr (shared > 48 * 1024) { ninfer::raise_dynamic_shared_memory(kernel, shared); }
         kernel<<<dim3(blocks_for(count, Br), g::kHeads), Br * 2, shared, stream>>>(
             Heads{query, wide}, Heads{key, narrow}, Heads{value, narrow}, first, count, 0, 0,
-            StoreGated{out, gate, wide});
+            store);
     };
-    // Wide tiles stage 96 KiB a block; cards before Ampere allow 48 or 64.
-    if (ops::current_device_tier() >= ops::DeviceTier::Ampere) {
-        launch.operator()<64, 64>();
+    const auto sized = [&](const auto& store) {
+        // Wide tiles stage 96 KiB a block; cards before Ampere allow 48 or 64.
+        if (ops::current_device_tier() >= ops::DeviceTier::Ampere) {
+            launch.template operator()<64, 64>(store);
+        } else {
+            launch.template operator()<32, 32>(store);
+        }
+    };
+    if (out.bf16 != nullptr) {
+        sized(StoreGated{out.bf16, gate, wide});
     } else {
-        launch.operator()<32, 32>();
+        sized(EncodeGated{out.int8, wide, tiled(count), gate, balance});
     }
     check_launch("causal attention");
 }
@@ -1150,9 +1453,11 @@ void causal_attention(const __nv_bfloat16* query, const __nv_bfloat16* key,
 void plain_norm(const float* x, const int* rows, int width, float* out, int count,
                 cudaStream_t stream) {
     if (width == g::kHidden) {
-        row_norm<g::kHidden, true, false>(x, rows, nullptr, nullptr, 1e-5f, out, count, stream);
+        row_norm<g::kHidden, true, false>(x, rows, nullptr, nullptr, 1e-5f,
+                                          StoreFp32Rows{out, width}, count, stream);
     } else if (width == 2 * g::kHidden) {
-        row_norm<2 * g::kHidden, true, false>(x, rows, nullptr, nullptr, 1e-5f, out, count, stream);
+        row_norm<2 * g::kHidden, true, false>(x, rows, nullptr, nullptr, 1e-5f,
+                                              StoreFp32Rows{out, width}, count, stream);
     } else {
         throw std::invalid_argument("dexter: no layer norm of this width");
     }

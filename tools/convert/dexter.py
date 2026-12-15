@@ -3,17 +3,24 @@
 Dexter-1 is a Qwen3.5 0.8B vision-language backbone whose prefix is one forward pass: the task
 prompt, the screen, a magnified crop around the cursor, the cursor history and four head tokens.
 Small heads read the final hidden states as a pointer position, a gesture and a task status; the
-model generates no tokens. The release runs the backbone in BF16, so the artifact's matrices are
-BF16 and nothing the release computes with is lost. Norms, biases, the position table and the heads
-are FP32.
+model generates no tokens. Norms, biases, the position table and the heads are FP32, the patch
+embedding, the merger and the token table BF16. The towers' matrices depend on the recipe:
+
+  * `dexter_bf16`: BF16, as the release runs them;
+  * `dexter_int8`: INT8 codes with a binary16 scale per 64 columns. The engine rounds the rows they
+    multiply to INT8 as well, a scale per 64 values, so each column is divided beforehand by a
+    factor that gives its inputs and its weights the same relative size. The factors follow from the
+    root mean square of every matrix's inputs, which `--source channels=FILE` names
+    (tests/models/dexter/reference.py writes the file). A norm or a linear matrix before the product
+    absorbs the factors; where neither does, `<matrix>/balance` stores them for the engine.
 
 Three matrices are stored in the row order the engine's fused kernels read:
 
-  * `attention/query` and `attention/gate` are the halves of each head's `q_proj` rows;
+  * `attention/input`: the first halves of each head's `q_proj` rows (the query), the second halves
+    (the output gate), `k_proj`, `v_proj`;
+  * `gdn/input`: `in_proj_qkv`, `in_proj_z`, `in_proj_a`, `in_proj_b`, zeros up to 128 rows;
   * `mlp/gate_up` alternates 8 rows of `gate_proj` with the same 8 rows of `up_proj`, so one
-    16-row tensor-core tile holds both factors of its SwiGLU products;
-  * `gdn/gates` holds the rows of `in_proj_a` and `in_proj_b`, then zeros up to 64 rows: the engine
-    computes whole 64-row tiles.
+    16-row tensor-core tile holds both factors of its SwiGLU products.
 
     python -m tools.convert --model dexter-1-0.8b --recipe dexter_bf16 --out dexter-1-0.8b.ninfer
 
@@ -24,11 +31,12 @@ The folder is the release's: `pretrained_model/` (the policy's config and weight
 from __future__ import annotations
 
 import json
+from functools import lru_cache
 from pathlib import Path
 
+import numpy as np
 import torch
 
-from .methods import cast_direct
 from .model import Model, Parameter
 from .resources import token_domain
 from .sources.logical import LogicalSource, select_rows
@@ -39,8 +47,10 @@ BACKBONE = "Qwen3_5ForConditionalGeneration"
 _VLM = "model.vlm_with_expert.vlm.model."
 # Rows of each factor in one m16 tensor-core tile of mlp/gate_up.
 GATE_UP_ROWS = 8
-# Rows of a tile of the engine\'s products.
-TILE_ROWS = 64
+# Rows of a tile of the engine's products.
+TILE_ROWS = 128
+# Columns that share a scale in an INT8 matrix.
+INT8_GROUP = 64
 
 
 def is_dexter(root: Path) -> bool:
@@ -212,7 +222,10 @@ def _resources(root: Path, backbone: dict, vocab: int):
     return references, {references[role]: data for role, data in payloads.items()}, count, special
 
 
-def build_model(root: Path, store: SafetensorsSource, statistics: SafetensorsSource) -> Model:
+def build_model(root: Path, store: SafetensorsSource, statistics: SafetensorsSource,
+                channels: SafetensorsSource | None = None) -> Model:
+    """The release's parameters; with `channels`, the towers' matrices in INT8."""
+
     root = Path(root)
     backbone = _read(root / "processor/config.json")
     text = text_config(backbone)
@@ -260,11 +273,11 @@ def build_model(root: Path, store: SafetensorsSource, statistics: SafetensorsSou
         scale(p + "mlp_norm", s + "post_attention_layernorm.weight", h)
         if kind == "linear_attention":
             g, a = p + "gdn/", s + "linear_attn."
-            add(g + "qkv", a + "in_proj_qkv.weight", (qkv, h))
-            add(g + "z", a + "in_proj_z.weight", (gdn_values * gd, h))
-            add(g + "gates", filled_rows(tuple(
-                tensor_source(store, a + f"in_proj_{role}.weight", (gdn_values, h))
-                for role in "ab"), TILE_ROWS), (TILE_ROWS, h))
+            rows = {"qkv": qkv, "z": gdn_values * gd, "a": gdn_values, "b": gdn_values}
+            filled = (sum(rows.values()) + TILE_ROWS - 1) // TILE_ROWS * TILE_ROWS
+            add(g + "input", filled_rows(tuple(
+                tensor_source(store, a + f"in_proj_{role}.weight", (count, h))
+                for role, count in rows.items()), filled), (filled, h))
             add(g + "a_log", a + "A_log", (gdn_values,), "fp32")
             add(g + "dt_bias", a + "dt_bias", (gdn_values,), "fp32")
             taps = text["linear_conv_kernel_dim"]
@@ -279,12 +292,13 @@ def build_model(root: Path, store: SafetensorsSource, statistics: SafetensorsSou
         else:
             g, a = p + "attention/", s + "self_attn."
             both = tensor_source(store, a + "q_proj.weight", (2 * heads * d, h))
-            for role, half in (("query", 0), ("gate", 1)):
-                add(g + role, select_rows(both, tuple(
-                    ((2 * head + half) * d, (2 * head + half + 1) * d) for head in range(heads))),
-                    (heads * d, h))
-            add(g + "key", a + "k_proj.weight", (kv_heads * d, h))
-            add(g + "value", a + "v_proj.weight", (kv_heads * d, h))
+            halves = [select_rows(both, tuple(
+                ((2 * head + half) * d, (2 * head + half + 1) * d) for head in range(heads)))
+                for half in (0, 1)]
+            narrow = [tensor_source(store, a + f"{role}_proj.weight", (kv_heads * d, h))
+                      for role in "kv"]
+            rows = 2 * (heads + kv_heads) * d
+            add(g + "input", filled_rows((*halves, *narrow), rows), (rows, h))
             scale(g + "query_norm", a + "q_norm.weight", d)
             scale(g + "key_norm", a + "k_norm.weight", d)
             add(g + "output", a + "o_proj.weight", (h, heads * d))
@@ -334,23 +348,118 @@ def build_model(root: Path, store: SafetensorsSource, statistics: SafetensorsSou
     add("text/policy/pointer_key", columns_of(key, 0, h), (pointer, h), "fp32")
     add("text/policy/pointer_key_position", columns_of(key, h, h + 2), (pointer, 2), "fp32")
     add("text/policy/pointer_key_bias", "model.pointer_head.key.bias", (pointer,), "fp32")
+    if channels is not None:
+        int8_model(model, channels)
     return model
 
 
-def dexter_bf16(model, recipe, sources):
-    """BF16 matrices, FP32 norms, biases, position table and heads; one parent per projection."""
+def _rows_divided(source: LogicalSource, divisor: torch.Tensor) -> LogicalSource:
+    columns = source.shape[1] if len(source.shape) == 2 else 1
+    return LogicalSource(
+        source.shape, f"rows({source.label}) / balance",
+        lambda begin, end: (source.values().float().reshape(-1, columns) /
+                            divisor[:, None]).reshape(-1)[begin:end])
 
-    if model.config.get("architectures") != list(ARCHITECTURES):
-        raise ValueError("the dexter_bf16 recipe requires a Dexter-1 release folder")
-    for name, parameter in model.parameters.items():
-        recipe.assign(name, format=parameter.direct_format, method=cast_direct,
-                      source=parameter.source)
-    for i, kind in enumerate(model.config["layer_types"]):
+
+def int8_matrix(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Codes and binary16 scales of [rows, columns] values, a scale per INT8_GROUP columns."""
+
+    rows, columns = weight.shape
+    if columns % INT8_GROUP:
+        raise ValueError(f"INT8 matrices need a multiple of {INT8_GROUP} columns, not {columns}")
+    groups = weight.float().reshape(rows, -1, INT8_GROUP)
+    peak = groups.abs().amax(-1).double().numpy() / 127
+    scale = peak.astype(np.float16)
+    # Rounding a scale down would clip its largest value.
+    scale = np.where(scale < peak, np.nextafter(scale, np.float16(np.inf)), scale)
+    if not np.isfinite(scale).all():
+        raise ValueError("an INT8 scale is outside the binary16 range")
+    scale = torch.from_numpy(scale)
+    codes = torch.round(groups / scale.double().clamp_min(2.0**-24)[..., None])
+    return codes.to(torch.int8).reshape(rows, columns), scale
+
+
+def int8_model(model: Model, channels: SafetensorsSource) -> None:
+    """Replaces the towers' matrices with INT8 ones, their columns balanced (the module's text)."""
+
+    text, vision = model.config, model.components["vision"]["config"]
+    parameters = model.parameters
+
+    def balance(name: str) -> torch.Tensor:
+        """What each input of a matrix is divided by, and its column multiplied by."""
+        weight = parameters[name].source.values().float().reshape(parameters[name].shape)
+        columns = weight.shape[1]
+        inputs = channels.read_flat(name, 0, columns).float().clamp_min(1e-9)
+        ratio = (inputs / weight.square().mean(0).sqrt().clamp_min(1e-9)).sqrt()
+        return ratio / ratio.log().mean().exp()
+
+    def replace(name: str, source: LogicalSource) -> None:
+        old = parameters.pop(name)
+        model.add(Parameter(name, old.shape, source, direct_format=old.direct_format))
+
+    def through_norm(name: str, *norms: str) -> None:
+        columns[name] = balance(name)
+        for norm in norms:
+            replace(norm, _rows_divided(parameters[norm].source, columns[name]))
+
+    def through_rows(name: str, *before: str, rows: slice | torch.Tensor) -> None:
+        columns[name] = balance(name)
+        for matrix in before:
+            divisor = torch.ones(parameters[matrix].shape[0])
+            divisor[rows] = columns[name]
+            replace(matrix, _rows_divided(parameters[matrix].source, divisor))
+
+    def stored(name: str) -> None:
+        columns[name] = balance(name)
+        factor = 1.0 / columns[name]
+        model.add(Parameter(name + "/balance", (len(factor),), LogicalSource(
+            (len(factor),), f"1 / balance({name})",
+            lambda begin, end: factor[begin:end]), direct_format="fp32"))
+
+    # Each matrix's factors come from the stored weights, so its own rows are divided last.
+    columns: dict[str, torch.Tensor] = {}
+    for i, kind in enumerate(text["layer_types"]):
         p = f"text/layers/{i}/"
-        if kind == "linear_attention":
-            recipe.group([p + "gdn/" + role for role in ("qkv", "z", "gates")])
-        else:
-            recipe.group([p + "attention/" + role for role in ("query", "gate", "key", "value")])
+        mixer = p + ("gdn/" if kind == "linear_attention" else "attention/")
+        through_norm(mixer + "input", p + "input_norm")
+        stored(mixer + "output")
+        through_norm(p + "mlp/gate_up", p + "mlp_norm")
+        up = torch.arange(2 * text["intermediate_size"]).reshape(-1, 2, GATE_UP_ROWS)[:, 1]
+        through_rows(p + "mlp/down", p + "mlp/gate_up", rows=up.reshape(-1))
+    for i in range(vision["depth"]):
+        p = f"vision/blocks/{i}/"
+        through_norm(p + "attention/qkv", p + "norm1", p + "norm1_bias")
+        through_rows(p + "attention/output", p + "attention/qkv", p + "attention/qkv_bias",
+                     rows=slice(2 * vision["hidden_size"], None))
+        through_norm(p + "mlp/up", p + "norm2", p + "norm2_bias")
+        stored(p + "mlp/down")
+
+    for name, factor in columns.items():
+        old = parameters.pop(name)
+
+        @lru_cache(maxsize=1)
+        def quantized(source=old.source, shape=old.shape, factor=factor):
+            return int8_matrix(source.values().float().reshape(shape) * factor)
+
+        rows, inputs = old.shape
+        model.add(Parameter(name + "/codes", (rows, inputs // 2), LogicalSource(
+            (rows, inputs // 2), f"int8({old.source.label})",
+            lambda begin, end, q=quantized: q()[0].reshape(-1).view(torch.uint16)[begin:end]),
+            direct_format="uint16"))
+        model.add(Parameter(name + "/scales", (rows, inputs // INT8_GROUP), LogicalSource(
+            (rows, inputs // INT8_GROUP), f"scales({old.source.label})",
+            lambda begin, end, q=quantized: q()[1].reshape(-1)[begin:end]),
+            direct_format="fp16"))
 
 
-RECIPES = {"dexter_bf16": dexter_bf16}
+def _recipe(name: str, int8: bool):
+    def check(model, recipe, sources):
+        if model.config.get("architectures") != list(ARCHITECTURES):
+            raise ValueError(f"{name} requires a Dexter-1 release folder")
+        if int8 != ("channels" in sources):
+            raise ValueError("dexter_int8 needs --source channels=FILE, and dexter_bf16 reads none")
+
+    return check  # build_model names every parameter's format and source
+
+
+RECIPES = {"dexter_bf16": _recipe("dexter_bf16", False), "dexter_int8": _recipe("dexter_int8", True)}

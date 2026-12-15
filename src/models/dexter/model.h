@@ -3,6 +3,7 @@
 #include "artifact/materializer.h"
 #include "core/device.h"
 #include "models/dexter/config.h"
+#include "models/dexter/kernels.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "ninfer/startup.h"
 
@@ -19,23 +20,25 @@ class Reader;
 
 namespace ninfer::models::dexter {
 
-using Matrix = const __nv_bfloat16*; // device, [outputs][inputs]
-using Values = const float*;         // device
+using kernels::Matrix;       // device, [outputs][inputs]
+using Values = const float*; // device
 
 struct LayerWeights {
     Values input_norm = nullptr, mlp_norm = nullptr;
-    // Gated DeltaNet: [qkv | z | gates], the gates [a | b | zeros] up to a tile of rows.
-    Matrix gdn_input = nullptr, convolution = nullptr, gdn_output = nullptr;
+    // Gated DeltaNet: [qkv | z | a | b | zeros].
+    Matrix gdn_input, gdn_output;
+    const __nv_bfloat16* convolution = nullptr;
     Values a_log = nullptr, dt_bias = nullptr, gdn_norm = nullptr;
     // Full attention: [query | gate | key | value].
-    Matrix attention_input = nullptr, attention_output = nullptr;
+    Matrix attention_input, attention_output;
     Values query_norm = nullptr, key_norm = nullptr;
-    Matrix gate_up = nullptr, down = nullptr;
+    Values output_balance = nullptr; // INT8 only: multiplies the output product's inputs
+    Matrix gate_up, down;
 };
 
 struct Affine {
-    Matrix weight = nullptr;
-    Values bias   = nullptr;
+    Matrix weight;
+    Values bias = nullptr;
 };
 
 struct NormWeights {
@@ -45,6 +48,7 @@ struct NormWeights {
 struct VisionBlockWeights {
     NormWeights norm1, norm2;
     Affine qkv, output, up, down;
+    Values down_balance = nullptr; // INT8 only: multiplies the inputs of `down`
 };
 
 struct HeadWeights {
@@ -52,6 +56,7 @@ struct HeadWeights {
 };
 
 struct Weights {
+    bool int8 = false; // the towers' matrices are INT8, not BF16
     const __nv_bfloat16* token_embedding = nullptr; // host, [vocabulary][hidden]
     Values final_norm                    = nullptr;
     std::vector<LayerWeights> layers;
@@ -94,8 +99,8 @@ private:
 // Whether the artifact's text component is Dexter's.
 [[nodiscard]] bool is_dexter(const artifact::Reader& reader);
 
-// The weights go to the device in the release's precision; the token embedding table, of which a
-// step reads some 150 rows, stays on the host.
+// The weights go to the device as stored; the token embedding table, of which a step reads some 150
+// rows, stays on the host.
 [[nodiscard]] std::unique_ptr<Model> load_model(const artifact::Reader& reader,
                                                 DeviceContext& device,
                                                 const StartupObserver* observer = nullptr);
