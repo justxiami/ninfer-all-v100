@@ -1,623 +1,79 @@
-# NInfer-all
+# NInfer-all V100 TP4 — the 4 × V100 (SM70) optimization line on ninfer-all · ninfer-all 之上的 4 × V100（SM70）优化线
 
-A C++/CUDA inference engine for the Qwen3.5 model family (Qwen3.6 and Qwen3.8 27B, Qwen3.6-35B-A3B,
-their fine-tunes and Ternary Bonsai 2), Qwen3.8-Flash-Next and Edge0's latent-MoE models built on it,
-Gemma 4 26B-A4B, Recursive's Flint and DeepSeek-V4.1-Flash, on NVIDIA GPUs from Volta to consumer Blackwell, from 8 GB of memory. It serves the OpenAI, Anthropic
-and llama.cpp APIs from one GPU, or from up to eight as pipeline stages on Linux. The same chat model
-answers [typed decisions](docs/serving.md#typed-decisions): choice, yes/no and score questions about
-a state, each option with its probability, through TypeSafe's System One and OpenAI's Decisions APIs.
+[Change history (45 entries, verbatim)](docs/v100-tp4/changelog.md) · 各节中英双语并列；本文不含部署机私有路径。
 
-[What's New](#whats-new) · [Quick start](#quick-start) · [Supported GPUs](#supported-gpus) · [Models](#artifacts) ·
-[Highlights](#highlights) · [Features](#features) · [Docker](#docker) · [Building](#building) ·
-[Documentation](docs/README.md)
+> Fork of [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all) (Apache-2.0) at baseline commit `40d913db2` (merge of upstream PR #355, 2026-11-13). Branch `v100-tp4` carries **45 engine changes** (author dates 2026-11-17/18) — the V100 tensor-parallel optimization line of a production-class serving engine running Qwen3.8-27B (dense, NVFP4) on 4 × V100-16GB (SXM2, NVLink, CUDA 12.8).
+>
+> 本仓库是 [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all)（Apache-2.0）在基线提交 `40d913db2`（上游 PR #355 合并，2026-11-13）上的 fork。`v100-tp4` 分支携带 **45 个引擎改动**（作者日期 2026-11-17/18），即一台 4 × V100-16GB（SXM2、NVLink，CUDA 12.8）上跑 Qwen3.8-27B（dense、NVFP4）的生产级服务引擎的 V100 张量并行优化线。
 
-NInfer-all continues [NInfer](https://github.com/Neroued/ninfer) through the NInfer-3090 line and
-carries the work of several forks; [CONTRIBUTORS.md](CONTRIBUTORS.md) credits each of them.
+## TL;DR / 一句话简介
 
-> [!NOTE]
-> **Support GPU testing.** Choose a custom amount on [GitHub Sponsors](https://github.com/sponsors/iamwavecut)
-> to help cover GPU rentals for correctness checks, kernel tuning, and benchmarks.
-> This is a voluntary contribution without sponsor benefits.
-> For compute credits, GPU access, or individual sponsorship terms,
-> [contact the maintainer](https://selit.ski/#contact) directly.
+**EN** — Forty-five env-gated changes in four areas, each individually rollbackable: **(1) QPN decode lane** — gate/up fused into one paired launch (`NINFER_QPN_GATEUP_PAIRED`), one FP16 activation image for the wide decode projections (`NINFER_QPN_WIDE_PRECAST`), and the four measured launch/precast wins promoted to the default path; **(2) MTP stem & draft** — the stem's two adjacent norms in one launch (`NINFER_MTP_RMSNORM_PAIR`), draft-step graph replay with this round's window patched in (`NINFER_MTP_DRAFT_GRAPH`), the fc contracted by k-shard per rank (`NINFER_MTP_FC_KSHARD`) plus a replicated prepacked fc (`NINFER_MTP_FC_PARALLEL`), stem broadcast fanned out on one side stream per peer (`NINFER_MTP_STEM_STREAMS`); **(3) TP communication** — a divided head gathered/moved with the push exchange's own stores and with the NCCL group (`NINFER_TP_PEER_HEAD`, `NINFER_TP_NCCL_HEAD`), every head shape warmed eagerly before the first CUDA-graph capture; **(4) Q4 draft head** — load-time prepack into the QPN decode-lane order made the default path (`NINFER_Q4_PREPACK`), with a tile-scale stride fix and paired-arm diagnostics. Where a knob's arithmetic is neutral, the greedy output contract stays byte-identical (sha-verified A/B).
 
-## What's New
+**中文** — 45 个 env 开关门控的改动，分四块，每项可单独回滚：**(1) QPN decode 通道**——gate/up 合成一次成对发射（`NINFER_QPN_GATEUP_PAIRED`）、宽投影共用一张 FP16 激活图（`NINFER_QPN_WIDE_PRECAST`）、四项实测 launch/precast 收益转为默认路径；**(2) MTP stem 与草稿**——stem 相邻两个 norm 合并发射（`NINFER_MTP_RMSNORM_PAIR`）、草稿步从图重放并补丁当轮窗口（`NINFER_MTP_DRAFT_GRAPH`）、fc 按 rank 做 k-分片收缩（`NINFER_MTP_FC_KSHARD`）并复制预打包 fc（`NINFER_MTP_FC_PARALLEL`）、stem 广播每 peer 一条 side stream 展开（`NINFER_MTP_STEM_STREAMS`）；**(3) TP 通信**——切分头用 push exchange 自身的 store 搬运、用 NCCL group 收集（`NINFER_TP_PEER_HEAD`、`NINFER_TP_NCCL_HEAD`），首次 CUDA graph 捕获前把全部头形 eager 预热；**(4) Q4 草稿头**——加载期预打包进 QPN decode 通道序并转为默认路径（`NINFER_Q4_PREPACK`），含 tile scale stride 修复与成对臂诊断。算术中性处贪心输出保持逐字节一致（sha 验证 A/B）。
 
-<!-- Novelties only: a new model, family, artifact, platform, option, endpoint, format or mode, or a measured speedup of a path that worked. No fixes of any kind (crashes, wrong output, failed starts, missed cases, regressions and the speedups that win them back, the options and defaults they bring), no guards, diagnostics, internal, CI, build, test or documentation changes, and no chronicle: a date without a novelty gets no line. One line per date, a few words per item, each linked to the document with its details; no descriptions, mechanisms, measurements or hardware. Full rule: CONTRIBUTING.md, "Documentation describes the current state". -->
+## Why this fork / 为什么有这个分支
 
-- **2026-11-13:** [Edge0-145B and Edge0-120B](docs/edge0.md), latent-MoE models on the Flash-Next skeleton, converted from Edge0's release folders and [published](#artifacts) for all four releases with the base model's Vision tower, ggml's [NVFP4 blocks](docs/gguf.md), Flash-Next and Edge0 models reading [either family's n-gram table](docs/qwen3-8-flash-next.md#another-table-of-the-same-shape), [DSpine drafting](docs/cli.md#speculative-decoding) in every family from a drafter artifact of its own (`--spec dspine --draft-model`) with [Tencent's Qwen3.8-27B drafter converted](https://huggingface.co/WaveCut/Qwen3.8-27B-DSpine-b16-NInfer-v3), [`--adaptive-mtp` for DFlash, DFlash2 and DSpine](docs/serving.md#adaptive-mtp) on Qwen3.5-core models, and DeepSeek-V4.1 [hot Engram rows in RAM](docs/deepseek-v41.md#the-hot-row-profile) (`--ngram-residency ram-hot`), with a hot-row profile in the published Engram table and in [Edge0's FP8 n-gram table](docs/edge0.md).
-- **2026-11-12:** [Launch configuration files](docs/cli.md#launch-configuration-files) (`--config`), with [one for each launch recipe](docs/recipes.md) in `configs/`.
-- **2026-11-11:** [Faster prefill](docs/maintainer/qwen3_5-model.md#prefill-decode-and-mtp) and [request preparation](docs/maintainer/qwen3_5-model.md#request-preparation) in every family, disk experts read [from a second drive or straight into GPU memory](docs/expert-disk-reads.md) (`--expert-mirror`, `--expert-direct`), and [Gumbel-max sampling with drafts drawn the same way](docs/cli.md#speculative-decoding) (`--gumbel-sampling`).
-- **2026-11-10:** [DFlash2 drafting for Qwen3.6-35B-A3B](docs/cli.md#speculative-decoding), Flash-Next artifacts of [Unsloth's Dynamic v3.1 GGUFs](docs/qwen3-8-flash-next.md#convert), Flash-Next prompts past 8,192 tokens [prefilling 1.1-1.4 times as fast](docs/qwen3-8-flash-next.md#expert-placements) with host or disk experts, Qwen3.5-core prompts that the hybrid cache taps [prefilling in one pass](docs/maintainer/hybrid-prefix-cache-spec.md#72-in-pass-exact-taps) (a 213-token first prompt 11% sooner), the hybrid cache over pipeline stages and tensor parallelism with [`--use-alt-prefix-caching`](docs/serving.md#server-options), DeepSeek-V4.1 [attention caches in the release's FP8/FP4 codes](docs/deepseek-v41.md#what-runs), DSpark drafting with host or disk experts [keeping 64 drafter experts a block on the GPU](docs/deepseek-v41.md#the-drafters-experts), 1.12 times as fast on an RTX 4090 (`--draft-experts`), Flash-Next with device experts [decoding 1.10 times as fast](docs/qwen3-8-flash-next.md#execution) (1.12 with MTP), and context lookup that [keeps the occurrence it copies](docs/flint.md#measurements), 1.06-1.40 times as fast on answers that copy one of two versions of a file (`--lookup-ngram`), and [`--kv-dtype bf16p`](docs/cli.md#context-and-memory), BF16's KV bits in 23% fewer bytes.
-- **2026-11-07:** Flash-Next [media prompts in the context cache](docs/qwen3-8-flash-next.md#media-conversations-on-one-rtx-4090) and [MTP drafts for media requests](docs/qwen3-8-flash-next.md#mtp-speculative-decoding).
-- **2026-11-06:** Faster Q4_K [prompts](docs/device-profiles.md#what-is-calibrated) for dense layers and routed experts.
-- **2026-11-05:** Faster DeepSeek-V4.1 [prefill tail](docs/deepseek-v41.md#the-prefill-tail), [IQ1_M expert prompts](docs/deepseek-v41.md#iq1_m-experts-in-prompt-chunks) and [Engram reads](docs/deepseek-v41.md#the-engram-table).
-- **2026-11-04:** Flash-Next [DFlash2 drafting](docs/qwen3-8-flash-next.md#dflash2-speculative-decoding), faster Flash-Next [tensor parallelism](docs/maintainer/pipeline-stages.md#tensor-parallelism-of-qwen38-flash-next) and [concurrent requests with host experts](docs/qwen3-8-flash-next.md#sequences-kv-and-the-context-cache), [BF16 and 8-bit tensor-parallel prompt partials](docs/maintainer/pipeline-stages.md#tensor-parallelism), faster [expert parallelism](docs/maintainer/pipeline-stages.md#expert-parallelism-of-the-other-moe-families), and DeepSeek-V4.1-Flash [conversion of ISTA-DASLab's llama.cpp-layout GGUFs and Coder build](docs/deepseek-v41.md#converting) with a [published Coder artifact](docs/deepseek-v41.md#running).
-- **2026-11-03:** Faster [tensor-parallel decode and prefill](docs/maintainer/pipeline-stages.md#tensor-parallelism) for Qwen3.5-core models and llama.cpp [control vectors and direction LoRA adapters](docs/serving.md#lora-adapters-and-control-vectors).
-- **2026-11-02:** [Tensor parallelism](docs/maintainer/pipeline-stages.md#tensor-parallelism) selects exchange routes by size from startup timings, including peer writes.
-- **2026-10-30:** [Bundled media libraries](docs/release-archive-linux.md#media-libraries), [pre-Blackwell NVFP4](docs/cli.md#common-options), Qwen3.5 FP32 logits, a faster first request after startup, and [prefill pacing](docs/serving.md#execution-behavior).
-- **2026-10-29:** [Faster tensor-parallel prefill](docs/maintainer/pipeline-stages.md#tensor-parallelism), with native NVFP4/FP8 shares on RTX 50.
-- **2026-10-27:** [Tensor parallelism](docs/maintainer/pipeline-stages.md#tensor-parallelism) speeds up decode without peer access and covers all Flash-Next layers.
-  Qwen3.5 gains [invariant attention](docs/maintainer/qwen3_5-model.md#invariant-attention).
-  The [DeepSeek-V4.1-Flash STQ drafter](docs/deepseek-v41.md#the-stq-drafter) uses half the VRAM of Unsloth's drafter.
-- **2026-10-26:** Flash-Next [prefills and decodes faster with disk experts](docs/qwen3-8-flash-next.md#expert-placements).
-  [Tensor parallelism](docs/maintainer/pipeline-stages.md#tensor-parallelism) supports all dense weight formats and DFlash.
-  All MoE families support [expert parallelism](docs/maintainer/pipeline-stages.md#expert-parallelism-of-the-other-moe-families).
-  [DeepSeek-V4.1-Flash](docs/deepseek-v41.md) gains CPU-assisted expert execution, DSpark drafting, and image input.
-- **2026-10-25:** NInfer supports [DeepSeek-V4.1-Flash](docs/deepseek-v41.md) from IQ1_M GGUF with host or disk experts.
-  Dense Qwen3.5-core models gain `--tensor-parallel`.
-- **2026-10-24:** [Flint](docs/flint.md#measurements) decodes 348 tok/s on an RTX 5090 and 210 on an RTX 4090 with host experts.
-- **2026-10-23:** NInfer supports [Flint](docs/flint.md) from Unsloth's UD-Q4_K_XL GGUF.
-  [Native releases](https://github.com/iamwavecut/ninfer-all/releases) cover Windows and Debian 13 with CUDA 12.9 and 13.4.
-- **2026-10-22:** [Typed decisions](docs/serving.md#typed-decisions) are available at `/v1/decisions` and `/v1/systemone`.
-  Every model family supports YaRN.
-- **2026-10-20:** [CPU threads compute a share of host experts](docs/qwen3-8-flash-next.md#the-cpu-share) beside the GPU.
-- **2026-10-18:** The hybrid prefix cache is the server default.
-- **2026-10-17:** [Pipeline stages across GPU architectures](docs/build-linux.md#cards-of-several-architectures-in-one-pipeline) in one build.
-- **2026-10-16:** [Device profiles](docs/gpus.md) for 36 more GPUs; Gemma 4 and Qwen MoE experts in host memory or on disk.
-- **2026-10-14:** Turing (`sm_75`): the [TITAN RTX](docs/performance/titan-rtx-2026-10.md) and RTX 20 series.
-- **2026-10-12:** Volta (`sm_70`): the [Tesla V100](docs/performance/tesla-v100-2026-10.md).
-- **2026-10-11:** [Gemma 4 26B-A4B](docs/gemma4.md) with MTP, images and video.
-- **2026-10-06:** [Qwen3.8-Flash-Next](docs/qwen3-8-flash-next.md), experts on the GPU, in host memory or on disk.
-- **2026-09-26:** NInfer-all and [Qwen3.8-27B GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-v3).
-- **2026-09-23:** [Ternary Bonsai 2 27B](https://huggingface.co/WaveCut/Ternary-Bonsai-2-27B-NInfer-v3) on one RTX 3090.
+**EN** — Upstream `iamwavecut/ninfer-all` is a cross-generation consolidation line (Pascal → Blackwell); its active development is driven by newer cards (device profiles, routes, new-model bring-up), and the Volta tier is carried for compatibility. The work recorded here was built and measured on 4 × V100-16GB (SXM2, NVLink, CUDA 12.8) against Qwen3.8-27B (dense, NVFP4) and was never upstreamed: this fork exists to publish that V100 TP4 line in reproducible form. Three design choices follow from that purpose. Every change is env-gated so it can be A/B'd and rolled back on its own; where a knob's arithmetic is neutral, the greedy-output contract stays byte-identical (sha-verified). The baseline is pinned (`40d913db2`) and upstream is not tracked automatically — rebasing onto a newer upstream is a separate decision that needs its own paired measurements. And the repository is a source record only: no binaries, no deployment scripts, no host configs. Each changelog entry carries its own rationale: the problem it solves, the measured effect, the env knob, and the rollback.
 
-## Quick start
+**中文** — 上游 `iamwavecut/ninfer-all` 是覆盖 Pascal → Blackwell 的跨代整合线，近期开发集中在新卡（设备 profile、路由、新模型支持），Volta 只按兼容性 tier 维护。本仓库记录的工作是在 4 × V100-16GB（SXM2、NVLink，CUDA 12.8）上针对 Qwen3.8-27B（dense、NVFP4）做出来并实测的，未进上游；这个 fork 的存在就是为了把这条 V100 TP4 线以可复现的形式公开。三个由此而来的设计选择：每个改动都是 env 门控的，可以单独 A/B、单独回滚；算术中性处贪心输出的逐字节一致（sha 验证）不变；基线钉死在 `40d913db2`、不自动跟踪上游——rebase 到更新的上游是另一个决定，需要单独的配对测量；仓库只作源码记录，不带二进制、部署脚本与主机配置。changelog 的每一条都带着自己的原因：解决什么问题、实测效果、对应的 env 开关、怎样回滚。
 
-Download an artifact ([all models](#artifacts)) and serve it from the [Docker image](#docker). The server
-speaks the OpenAI and Anthropic APIs on http://localhost:8080/v1, answers typed decisions there, and
-each card picks up its device profile on its own.
+## Baseline & lineage / 基线与溯源
+
+Base tree: **iamwavecut/ninfer-all @ `40d913db2`** (Apache-2.0; `LICENSE` and `CONTRIBUTORS.md` untouched by this branch). The V100 decode record format interops byte-for-byte with 1Cat-vLLM's SM70 prepack records — kernel bodies are local evolution, not vendored copies; the TP/MTP engineering carries over from the tuxKOH/ninfer-v100xN fork chain. Every `NINFER_*` env knob on this branch is locally authored (verified by a provenance audit on 2026-12-07: 15/15 knobs, zero upstream-master hits). This branch intentionally does **not** track upstream commits after the baseline; rebases are separate, paired-measurement decisions.
+
+基线树：**iamwavecut/ninfer-all @ `40d913db2`**（Apache-2.0；本分支未动 `LICENSE` 与 `CONTRIBUTORS.md`）。V100 decode 记录格式与 1Cat-vLLM 的 SM70 prepack 记录逐字节互通——核体为本地演化而非 vendored 拷贝；TP/MTP 工程承自 tuxKOH/ninfer-v100xN fork 链。本分支所有 `NINFER_*` env 开关均为本机自产（2026-12-07 溯源审计：15/15 个 knob、上游 master 零命中）。本分支**不**跟踪基线之后的上游提交；rebase 是单独的、带配对测量的决定。
+
+## Scope / 分支范围
+
+- **Published here**: the 45-commit line plus this docs commit, on `v100-tp4` (the default branch).
+- **Not published**: probe/experiment branches (`attn/*`, `phaseC/*`, `r3/attn` …) remain local; engine binaries, deployment scripts and host configs are not part of this repo.
+- Full per-change history: [docs/v100-tp4/changelog.md](docs/v100-tp4/changelog.md) (verbatim subjects + bodies, oldest first).
+
+- **此处发布**：45 提交主线 + 本文档提交，在 `v100-tp4`（默认分支）上。
+- **不发布**：探针/实验分支（`attn/*`、`phaseC/*`、`r3/attn` 等）留在本地；引擎二进制、部署脚本与主机配置不属于本仓库。
+- 逐改动完整历史见 [docs/v100-tp4/changelog.md](docs/v100-tp4/changelog.md)（提交题目 + 正文逐字，从旧到新）。
+
+## Build / 构建
+
+**EN** — This branch adds source changes only; building follows the baseline tree's guide, [docs/build-linux.md](docs/build-linux.md). A Tesla V100 (`sm_70`) build needs Linux x86-64, CUDA 12.8 or 12.9 (CUDA 13 no longer compiles `sm_70`), GCC 13, `cmake`, `ninja`, `meson`, `pkg-config`, `nasm`, `zlib1g-dev`, `libcurl4-openssl-dev`, and the FFmpeg/dav1d release archives fetched once with `scripts/fetch-media-sources.sh` (SHA-256 pinned). Configure and build:
 
 ```bash
-hf download WaveCut/Ternary-Bonsai-2-27B-NInfer-v3 Ternary-Bonsai-2-27B-ninfer-v3.ninfer --local-dir models
-
-docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 \
-  -v "$PWD/models:/models" -v ninfer-cache:/cache \
-  ghcr.io/iamwavecut/ninfer-all:cuda13.4 serve /models/Ternary-Bonsai-2-27B-ninfer-v3.ninfer \
-  --model-id bonsai2-27b --max-context 262144 --kv-capacity 262144 --kv-dtype rk8v4 \
-  --gdn-state-fp16 --spec dflash2 --draft-tokens 5
-
-curl http://localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"bonsai2-27b","messages":[{"role":"user","content":"Hello"}]}'
-
-curl http://localhost:8080/v1/systemone -H 'Content-Type: application/json' -d '{
-  "state": {"ticket": "My card was charged twice for one order."},
-  "questions": {
-    "team": {"type": "choice", "instructions": "Which team should handle this?",
-             "criteria": {"billing": "payments and refunds", "shipping": "deliveries"}},
-    "urgent": {"type": "noul", "instructions": "Does the customer need a reply within the hour?"}}}'
-```
-
-The second request is a [typed decision](docs/serving.md#typed-decisions): each answer comes with the
-probability of every option, read from the model's first-token log probabilities of the labels.
-
-Flags for every model and memory size, from an 8 GB card to the largest context: [launch recipes](docs/recipes.md),
-each also a [configuration file](docs/cli.md#launch-configuration-files) in `configs/` that `--config`
-reads.
-
-<details>
-<summary><b>Without Docker</b> — the same flags on a build</summary>
-
-```bash
-ninfer-serve models/Ternary-Bonsai-2-27B-ninfer-v3.ninfer --model-id bonsai2-27b \
-  --max-context 262144 --kv-capacity 262144 --kv-dtype rk8v4 --gdn-state-fp16 \
-  --spec dflash2 --draft-tokens 5
-
-# The same options from the repository's configuration file.
-ninfer-serve --config configs/bonsai2-27b-dflash2.ini
-```
-
-A build listens on 127.0.0.1:8080 unless `--host` and `--port` say otherwise. [Building](#building) shows
-how to make one.
-
-</details>
-
-## Supported GPUs
-
-NVIDIA GPUs from Volta (compute capability 7.0) to consumer Blackwell (12.0), from 8 GB of memory:
-Ternary Bonsai 2 27B runs on an 8 GB RTX 3060 Ti, and Qwen3.8-Flash-Next streams its experts from
-host memory or disk through 8 GB. The two [Docker images](#docker) each contain all NInfer targets
-for their CUDA version in a shared runtime: CUDA 12.9 includes Volta, and CUDA 13.4 includes Blackwell.
-The native release pipeline also assembles a portable Windows or Linux package with **both** CUDA
-backends: `ninfer-<os>-x64-cuda12.9-13.4-<commit12>`. Its small command executables share one
-runtime per CUDA family. The launcher selects CUDA 12 for Volta, CUDA 13 for consumer Blackwell,
-and prefers CUDA 13 on overlapping targets when the driver supports it. All selected `--devices`
-must fit one backend. Use `--cuda-backend auto|12|13` to select it explicitly. No CUDA Toolkit
-installation is needed. Keep `backends/` and `help/` beside the executables. Linux also needs the
-recorded Debian system libraries. `--help` and `--version` do not load CUDA.
-
-Every card by name, with what has run on it:
-[Supported GPUs](docs/gpus.md).
-
-*Click a section to expand it.*
-
-<details>
-<summary><b>Architectures and builds</b> — six architectures, two CUDA variants</summary>
-
-| Architecture | Compute capability | Build | CUDA | Docker tags | Status |
-|---|---|---|---|---|---|
-| Blackwell: GeForce RTX 50, RTX PRO Blackwell | 12.0 | `120a` | 13.1 or newer, not 13.2.0 or 13.2.1 | `cuda13.4` | measured; built-in device profiles |
-| Ada Lovelace | 8.9 | `89`, or the `86` build | 12.8 or newer | both, native `89` | measured; built-in device profiles |
-| Ampere | 8.6 | `86` (the default) | 12.8 or newer | both | measured (the reference card); built-in device profiles |
-| Ampere, A100 class | 8.0 | `80` | 12.8 or newer | both | built-in device profiles; not benchmarked |
-| Turing | 7.5 | `75` | 12.8 or newer | both | measured; built-in device profiles |
-| Volta | 7.0 | `70` | 12.8 or 12.9 | `cuda12.9` | measured; built-in device profiles |
-| Hopper; data-center Blackwell; GB10; Pascal and older | | none | | | no build |
-
-</details>
-
-<details>
-<summary><b>What fits in your GPU memory</b> — measured, from 8 GB to 48 GB</summary>
-
-| GPU memory | Runs | Measured on |
-|---|---|---|
-| 8 GB | Ternary Bonsai 2 27B (24,576 tokens with `rk4v4`, no MTP); Qwen3.8-Flash-Next with its experts in host memory or on disk | RTX 3060 Ti |
-| 11 GB | Ternary Bonsai 2 27B (200,704 tokens with `rk4v4`; 143,360 with MTP) | RTX 2080 Ti |
-| 12 GB | Ternary Bonsai 2 27B (266,240 tokens); Qwen3.8-27B GSQ-RCO IQ3_S (8,192 tokens, no MTP) | RTX 3060 |
-| 16 GB | Gemma 4 26B-A4B Q4_0 (61,440 tokens); Qwen3.8-27B IQ3_S (241,664 tokens); the official Qwen3.8-27B with `--embedding-q4 --lm-head-q4` | Tesla V100-SXM2-16GB |
-| 24 GB | the official Qwen3.8-27B and its MXFP8 tune; Qwen3.6-35B-A3B `groupwise-int` on an RTX 3090; Flash-Next with every expert on the GPU over two cards; DeepSeek-V4.1-Flash with its experts in host memory or on disk | RTX 3090, RTX 4090, TITAN RTX |
-| 32 GB | Qwen3.6-35B-A3B NVFP4 (Blackwell only) | RTX 5090 |
-| 48 GB | Flash-Next Q2_0 with every expert on one card | L40S, RTX PRO 6000 |
-
-</details>
-
-<details>
-<summary><b>Device profiles and limits</b> — how a card gets its kernel routes</summary>
-
-- **Device profiles.** A profile picks the kernel route of every operation and width. The binary
-  carries profiles measured on 48 GPU models, from the Tesla V100 and RTX 2060 Super to the RTX PRO
-  6000 (the Profile column of [supported GPUs](docs/gpus.md#cards)); a built-in profile applies to
-  the same GPU name, compute capability and SM count. Any other card is calibrated once at first
-  start, which takes about half a minute to three and a half minutes, and the result is stored for
-  later starts; `ninfer-calibrate` measures again after a driver or clock change
-  ([device profiles](docs/device-profiles.md)). The `70` build runs its own
-  routes, so the V100 profiles hold only the GDN prefill switch and, for the 32 GB card, the Q8 MoE
-  prefill frontier.
-- **Architecture limits.** NVFP4 expert weights need a `120a` build. The Turing and Volta builds
-  replace instructions their GPUs lack and reshape kernels to their shared memory
-  ([Turing](docs/build-linux.md#turing-sm_75), [Tesla V100](docs/build-linux.md#tesla-v100-sm_70)).
-  Configure accepts no other target, so Pascal and older, Hopper and data-center Blackwell have no
-  build.
-- **Speed per card.** [Performance](docs/performance.md) lists the measured rates of every card.
-
-</details>
-
-## Artifacts
-
-Each name links to its Hugging Face card; a row of several builds links each build, with their sizes
-in the same order. The Flash-Next and Edge0 rows end with a link to
-[their n-gram tables](#flash-next-n-gram-tables), the DeepSeek rows with their Engram table. `hf download REPO FILE.ninfer --local-dir models`
-fetches a file. The Bonsai, GSQ-RCO, Flash-Next, Edge0, Gemma 4, Flint and DeepSeek-V4.1-Flash artifacts use
-formats that only this engine reads.
-✓ means the artifact carries the component, — that it does not.
-
-| Model | Size, GiB | Weights | Vision | MTP | DFlash2 | Proposal head | Notes |
-|---|---:|---|:-:|:-:|:-:|:-:|---|
-| [Ternary Bonsai 2 27B](https://huggingface.co/WaveCut/Ternary-Bonsai-2-27B-NInfer-v3) | 8.87 | ternary, 2.125 bits | ✓ | ✓ | ✓ | ✓ | Bonsai-trained MTP head and DFlash2 adapter |
-| Qwen3.8-27B: [official](https://huggingface.co/neroued/Qwen3.8-27B-NInfer) · [GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-v3) | 19.03 · 13.99 | groupwise-int (Q4/Q5) · GGUF blocks, 3.5 bits | ✓ | ✓ | ✓ | ✓ | the official artifact, which the reference tables use; ISTA-DASLab's GGUF blocks byte for byte with a Q6_K MTP head |
-| [Qwen3.8-27B, abliterated](https://huggingface.co/WaveCut/Huihui-Qwen3.8-27B-abliterated-NInfer-v3) | 19.03 | groupwise-int (Q4/Q5) | ✓ | ✓ | ✓ | ✓ | the official recipe |
-| [Qwen3.8-27B Uncensored, HauhauCS Aggressive](https://huggingface.co/WaveCut/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-DFlash2-NInfer-v3) | 19.03 | groupwise-int (Q4/Q5) | ✓ | ✓ | ✓ | ✓ | the tune's MTP head |
-| [Qwen3.8-27B MXFP8-CRACK](https://huggingface.co/WaveCut/Qwen3.8-27B-MXFP8-CRACK-NInfer-v3) | 16.96 | groupwise-int | ✓ | ✓ | — | ✓ |  |
-| [Qwen3.6-35B-A3B NVFP4](https://huggingface.co/WaveCut/Qwen3.6-35B-A3B-NVFP4-NInfer-v3) | 21.04 | NVFP4 experts, Q8 projections | ✓ | ✓ | ✓ | ✓ | RedHatAI's NVFP4 experts code for code, incoai's DFlash2 drafter; `sm_120a` GPUs only |
-| Qwen3.8-Flash-Next: [GSQ-RCO Q2_0](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-NInfer-v3) · [GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-NInfer-v3) · [UD-IQ2_XS](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-UD-IQ2_XS-NInfer-v3) · [UD-IQ3_XXS](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-UD-IQ3_XXS-NInfer-v3) · [n-gram tables](#flash-next-n-gram-tables) | 38.23 · 54.24 · 47.43 · 54.66 | GGUF blocks: ISTA-DASLab's GSQ-RCO 2.4 · 3.5 bits, Unsloth Dynamic v3.1 | ✓ | ✓ | ✓ | — | shared-Q8_0 MTP, incoai's Q4_0 DFlash2 drafter |
-| Qwen3.8-Flash-Next Coder GSQ-RCO: [IQ1_M](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Coder-IQ1_M-NInfer-v3) · [n-gram tables](#flash-next-n-gram-tables) | 30.76 | GGUF blocks | ✓ | ✓ | ✓ | — | expert-pruned coding build, 256 experts per layer; shared-Q8_0 MTP, incoai's Q4_0 DFlash2 drafter |
-| Edge0-145B: [NVFP4](https://huggingface.co/WaveCut/Edge0-145B-NVFP4-NInfer-v3) · [q3k](https://huggingface.co/WaveCut/Edge0-145B-q3k-NInfer-v3) · [n-gram tables](#flash-next-n-gram-tables) | 54.41 · 47.43 | NVFP4 · Q3_K/IQ4_NL latent experts, Q8_0 encoders and decoders | ✓ | ✓ | — | — | Edge0's release byte for byte, the base model's Vision tower; experts in host memory or on disk on one 48 GB card |
-| Edge0-120B: [NVFP4](https://huggingface.co/WaveCut/Edge0-120B-NVFP4-NInfer-v3) · [q3k](https://huggingface.co/WaveCut/Edge0-120B-q3k-NInfer-v3) · [n-gram tables](#flash-next-n-gram-tables) | 39.58 · 34.60 | NVFP4 · Q3_K/IQ4_NL latent experts, Q4_0 encoders and decoders | ✓ | ✓ | — | — | Edge0's release byte for byte, the base model's Vision tower; every expert on one 48 GB card |
-| [Gemma 4 26B-A4B it QAT](https://huggingface.co/WaveCut/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-NInfer-v3) | 14.75 | GGUF Q4_0 blocks | ✓ | ✓ | — | — | Google's QAT GGUF byte for byte; the MTP column is Google's QAT assistant |
-| [Flint UD-Q4_K_XL](https://huggingface.co/WaveCut/Flint-UD-Q4_K_XL-NInfer-v3) | 23.38 | GGUF blocks, Q8_0 to IQ3_S | — | — | — | — | Unsloth's UD-Q4_K_XL GGUF byte for byte; drafts by context lookup |
-| DeepSeek-V4.1-Flash-1017 GSQ-RCO: [IQ1_M](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer-v3) · [Engram table](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer-v3) | 117.18 · 103.32 | GGUF blocks, IQ1_S to IQ2_S experts | ✓ | — | — | — | ISTA-DASLab's GGUF byte for byte; experts in host memory or on disk; the release's vision tower (images); the release's DSpark drafter in beamster's STQ encoding (`--spec dspark`), or context lookup |
-| DeepSeek-V4.1-Flash-1017 GSQ-RCO Coder: [IQ2_XXS](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-NInfer-v3) · [Engram table](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer-v3) | 71.85 · 103.32 | GGUF blocks, IQ1_M to IQ2_XS experts | ✓ | — | — | — | ISTA-DASLab's expert-pruned coding build byte for byte, 192 of 384 experts per block; otherwise as the IQ1_M artifact |
-
-DeepSeek-V4.1-Flash models read the Engram table in their row, which the model names by digest; pass
-it with `--ngram-table`. The Engram table holds the release's IQ4_NL rows.
-Tencent's [DSpine drafter for Qwen3.8-27B](https://huggingface.co/WaveCut/Qwen3.8-27B-DSpine-b16-NInfer-v3)
-(2.27 GiB, Q8 layers and a BF16 code bridge) is an artifact of its own, which
-`--spec dspine --draft-model` loads beside any Qwen3.8-27B artifact.
-
-### Flash-Next n-gram tables
-
-Every Qwen3.8-Flash-Next and Edge0 model reads any table below with `--ngram-table`. A model names
-the table it was converted with, and the engine accepts any table of the model's shape, in any row
-format ([another table of the same shape](docs/qwen3-8-flash-next.md#another-table-of-the-same-shape)).
-Perplexity: the first 40 KB of WikiText, INT8 KV, one A40.
-
-| Table | Size, GiB | Rows | Hot-row profile | Named by | Perplexity: Flash-Next Q2_0 · Edge0-120B-q3k |
-|---|---:|---|:-:|---|---|
-| [IQ4_NL](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-v3) | 26.92 | IQ4_NL blocks, 90 bytes a row: the GSQ-RCO and Unsloth releases' table byte for byte | ✓ | Flash-Next builds, Coder | 2.542153 · 5.017691 |
-| [FP8](https://huggingface.co/WaveCut/Edge0-ngram-table-FP8-NInfer-v3) | 48.38 | FP8 E4M3 codes and an FP16 scale, 162 bytes a row: Edge0's `ple-fp8.gguf` codes byte for byte, its one scale in every row | ✓ | Edge0 builds | 2.531971 · 4.964565 |
-
-The official NInfer artifacts (Qwen3.6-27B, Qwen3.6-35B-A3B and Qwen3.8-27B, `groupwise-int` and
-`nvfp4`) load too; the [documentation map](docs/README.md#model-artifacts) links them. Weight
-conversion shows how the [Bonsai](docs/weight-conversion.md#ternary-bonsai-2-27b) and
-[GSQ-RCO](docs/weight-conversion.md#a-mixed-precision-qwen38-27b-gguf) artifacts are built.
-
-## Highlights
-
-Ternary Bonsai 2 27B decodes 397 tok/s on an RTX 5090 with DFlash2 and holds a 978,944-token context with
-every planted code found. Qwen3.8-Flash-Next decodes 138 tok/s with every expert on one RTX PRO 6000, and
-96 tok/s with its experts in host memory on one RTX 5090. DeepSeek-V4.1-Flash decodes 52 tok/s on one
-RTX 5090, 48 on one RTX PRO 6000 and 39 on one RTX 4090 with its 106.7 GiB of experts in host memory. Every table of
-every card is on the [performance page](docs/performance.md).
-
-*Click a section to expand it.*
-
-<details>
-<summary><b>Ternary Bonsai 2 27B</b> — up to 397 tok/s, a million tokens of context</summary>
-
-Measured in September 2026, one card each, greedy, one request unless the column says otherwise.
-
-| Card | Short chat, DFlash2 7 drafts (tok/s) | After a 261K-token document (tok/s) | 261K-token prompt, to the first token | Largest context, all three codes found | Eight requests at once, MTP 3 (tok/s) |
-|---|---:|---:|---:|---:|---:|
-| RTX 3090 | 202 | 90 | 215 s | 970,752 | 551 |
-| RTX 4090 | 256 | 123 | 102 s | 958,464 | 824 |
-| RTX 5090 | 397 | 218 | 82 s | 978,944 | 1,063 |
-| RTX PRO 6000 | 381 | 218 | 78 s | 1,048,576, two of three codes | 1,155 |
-
-The RTX PRO 6000 (96 GB) starts at the engine's ceiling of 1,048,576 tokens with every KV format and drafter.
-Filled to it, the model misses the code at 90% (about 943K); up to about 880K it found every code on every card.
-
-</details>
-
-<details>
-<summary><b>Qwen3.8-27B</b> — up to 237 tok/s, 872,448 tokens of context filled</summary>
-
-The official `groupwise-int` artifact, measured in September 2026, one card each, greedy, one request unless the column says otherwise.
-
-| Card | Short chat, DFlash2 7 drafts (tok/s) | Largest context, all three codes found | Eight requests at once, MTP 3 (tok/s) |
-|---|---:|---:|---:|
-| RTX 3090 | 118 | 417,792 | 329 |
-| RTX 4090 | 149 | 405,504 | 442 |
-| RTX 5090 | 236 | 872,448 | 690 |
-| RTX PRO 6000 | 237 | 1,048,576, two of three codes | 739 |
-
-- **RTX PRO 6000 against RTX 5090.** Re-measured in October beside an RTX 5090, both at 600 W, the
-  PRO 6000 came back within 2% of September wherever the drafts accepted the same share. One
-  request's decode is bound by memory bandwidth, and both cards have 1.79 TB/s of GDDR7 (Bonsai 2
-  without speculation: 167.7 against 170.4 tok/s). The PRO 6000's 188 SMs against 170 show where
-  compute decides: the 261K prompt is 2% faster and eight requests at once 6 to 7% faster
-  ([re-check](docs/performance.md#rtx-pro-6000-against-rtx-5090-october-2026)).
-- **Draft length.** DFlash2 with seven drafts is fastest on short answers; after long documents the
-  best count is three to seven. MTP runs up to fifteen drafts and is fastest at three to five.
-
-</details>
-
-<details>
-<summary><b>Qwen3.8-Flash-Next</b> — 138 tok/s with the experts on a GPU, 98 tok/s from host memory</summary>
-
-The Q2_0 release (35.9 GiB model and 26.8 GiB n-gram table), one request, greedy, October 2026. Decode of
-a short answer, in tok/s:
-
-| Card | Every expert on the GPUs | Experts in host memory | Experts on disk, in the page cache | Experts on disk, cold |
-|---|---:|---:|---:|---:|
-| RTX PRO 6000 | 138 (one card) | 55 | 76 | 35 |
-| RTX 5090 | 136 (two cards) | 98 | 72 | 38 |
-| RTX 4090 | 97 (two cards) | 74 | 47 | 21 |
-| RTX 3090 | 90 (two RTX 3090 Ti) | 39 | 28 | 20 |
-
-Prefill of a 4,463-token prompt, in tok/s:
-
-| Card | Every expert on the GPUs | Experts in host memory | Experts on disk, in the page cache | Experts on disk, cold |
-|---|---:|---:|---:|---:|
-| RTX PRO 6000 | 2,939 | 1,297 | 2,024 | 1,000 |
-| RTX 5090 | 3,809 | 3,290 | 1,827 | 1,108 |
-| RTX 4090 | 3,608 | 1,801 | 1,144 | 558 |
-| RTX 3090 | 1,504 | 663 | 503 | 474 |
-
-- **The host matters.** Host and disk rows depend on the host as much as on the card. The RTX 5090
-  host had PCIe 5.0 x16, the RTX PRO 6000 and RTX 4090 hosts PCIe 4.0 x16, and the RTX 3090 host
-  PCIe 3.0 x16 and two sockets (the test ran pinned to the GPU's node). The host, disk and cold
-  columns of the three GeForce cards were measured on October 26, the rest on October 5 and 6.
-- **Prompt spans.** With host or disk experts a prompt prefills in spans of up to eight chunks
-  (sixteen for one request at a time), so each layer's missing experts cross the bus once per
-  span. From the CLI with Q2_0 disk experts in the page cache, a 7,680-token prompt prefilled at
-  1,830 tok/s on the RTX 5090 and the answer decoded at 115 tok/s, against 450 and 32 chunk by
-  chunk
-  ([three cards](docs/qwen3-8-flash-next.md#expert-placements)).
-- **Other releases and cards.** IQ3_S, the Coder IQ1_M build and the 8 and 12 GB cards are in the
-  [expert placements](docs/performance.md#expert-placements). Six reasoning requests at once on two
-  RTX 5090s produced 193 tok/s of output with Q2_0.
-
-</details>
-
-<details>
-<summary><b>DeepSeek-V4.1-Flash</b> — 52 tok/s on one RTX 5090, 48 on one RTX PRO 6000 (DSpark: 1.3 to 2.1 times as fast), 34 to 39 on one RTX 4090</summary>
-
-ISTA-DASLab's GSQ-RCO IQ1_M GGUF (112.7 GiB, and its 103.0 GiB Engram table), one request, greedy,
-thinking off, one GPU, October 2026. The routed experts stay in pinned host memory or in the file,
-the card caches as many as fit, and CPU threads compute a share of each decode call's missing host
-experts:
-
-| Card | Experts cached on the card | Host experts: short answer (tok/s) | after 8,086 tokens (tok/s) | prefill of 8,086 tokens (tok/s) | Disk experts, page cache warm: short answer (tok/s) |
-|---|---:|---:|---:|---:|---:|
-| RTX PRO 6000 | 74% | 48.0 | 45.3 | 1,310 | 37.4 |
-| RTX 5090 | 15% | 51.5 | 42.2 | 912 | 16.7 |
-| RTX 4090 | 7% | 33.8 | 27.5 | 915 | 9.5 |
-| RTX 3090 | 7% | 19.8 | 15.2 | 416 | 6.0 |
-
-The RTX PRO 6000 row is an earlier build that ran prompts chunk by chunk and copied every missing
-expert; the others ran on October 26 on hosts with PCIe 5.0 (RTX 5090), 4.0 (RTX 4090) and 3.0
-(RTX 3090) links ([per card](docs/deepseek-v41.md#per-card)). On an RTX 4090 host with 64 CPU cores
-the build decodes at 38.9 and 31.4 tok/s, against 33.5 and 26.6 when it copies every miss
-([the CPU share](docs/deepseek-v41.md#the-cpu-share)); there Strata 0.2.6 decodes the same GGUF at
-34 to 40 tok/s, computing about half the experts on its CPU threads, and prefills at 635 to 690
-tok/s ([measurements](docs/deepseek-v41.md#measurements)). With host experts the server peaks at 116
-GiB of host memory. On October 27, with the release's DSpark drafter (`--spec dspark`, 3.58 GiB on
-the card in the STQ encoding the artifact carries), an RTX PRO 6000 decoded five requests 1.28 to
-2.07 times as fast as without it, and an RTX 4090 decoded code and reasoning 1.19 and 1.21 times as
-fast, the other three requests 0.85 to 1.02 times, prefilling at plain speed
-([the drafter](docs/deepseek-v41.md#the-stq-drafter)). With `--vision` it reads images through
-the release's vision tower ([images](docs/deepseek-v41.md#images)).
-
-</details>
-
-## Features
-
-*Click a section to expand it.*
-
-<details>
-<summary><b>Models and weight formats</b> — Qwen3.5 family, GGUF block formats, Ternary Bonsai 2, Flash-Next, Gemma 4, Flint, DeepSeek-V4.1-Flash</summary>
-
-- **Qwen3.5 family.** Dense and MoE (`Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM`) with MTP,
-  DFlash (35B-A3B) and DFlash2 (Qwen3.8-27B, 35B-A3B) drafters, Vision for images and video, and
-  `groupwise-int`, FP8, NVFP4 and ternary weights. Native MoE routed experts can stay in pinned
-  host memory or the artifact's files, brought into whole-layer GPU banks with an optional device
-  cache ([expert residency](docs/maintainer/qwen3_5-model.md#routed-expert-residency)). NVFP4
-  expert banks prefill through W4A4 and need a `120a` build.
-- **GGUF block formats.** Releases that pick a ggml type per tensor, such as ISTA-DASLab's GSQ-RCO,
-  convert without requantization and multiply their blocks in place. The 3.5-bit Qwen3.8-27B IQ3_S
-  release holds 10.95 GiB of weights instead of 15.9, scores WikiText-2 perplexity 7.071 (the
-  official artifact: 7.286) and decodes at 59.9 tok/s against the official artifact's 40.3 on an
-  RTX 3090 ([GGUF block formats](docs/gguf.md)).
-- **Ternary Bonsai 2 27B.** PrismML's [ternary Qwen3.8-27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf)
-  runs from `t2_g128_fp16` weights: 2.125 bits per weight, imported without rounding, with the
-  Hadamard rotations fused into the norms and gates and integer activations for its projections.
-  The `bonsai2_27b_ternary` recipe adds ProCreations' MTP head and DFlash2 adapter and an exact
-  proposal head.
-- **Qwen3.8-Flash-Next.** The 125B-parameter MoE (512 experts, about 6B active) from the GSQ-RCO
-  GGUF releases, with its experts on the GPUs, in pinned host memory with a GPU cache
-  (`--expert-residency host`) or in the artifact's files read into a GPU cache
-  (`--expert-residency disk`, under 1 GB of RAM). It serves up to eight requests with prefix reuse,
-  structured output, images and video, and MTP drafting. On two RTX 5090s the Q2_0 release scores
-  93.3% on AIME 2025 and 86.4% on GPQA-Diamond ([Qwen3.8-Flash-Next](docs/qwen3-8-flash-next.md)).
-- **Gemma 4 26B-A4B.** Google's QAT Q4_0 GGUF release, imported block for block (13.4 GiB), or a
-  mixed-format GGUF of it: the sliding-window and full-attention blocks (the latter caching values
-  only), the dense MLP beside 128 routed experts, every `--kv-dtype` format, up to eight concurrent
-  requests with prefix reuse through host memory and shared system prompts, tool calls and
-  structured output, images and video through the release's vision tower (on the
-  GPU, streamed from pinned memory or on CPU threads), and Google's multi-token-prediction assistant
-  for speculative decoding. On an RTX 3090 it prefills a 10,000-token prompt at 6,045 tok/s and decodes at 215
-  tok/s, 190 after 10,000 tokens, against llama.cpp's 4,697, 169 and 152 on the same GGUF; with two
-  drafts a round chat answers decode at 291 tok/s instead of 209 ([Gemma 4](docs/gemma4.md)).
-- **Flint.** Recursive's 39.8B coding MoE (2.5B active), from a llama.cpp GGUF such as Unsloth's
-  UD-Q4_K_XL, imported block for block (23.4 GiB): sliding-window and position-free full-attention
-  blocks with learned sinks, 256 routed experts beside a shared one, up to eight concurrent
-  requests with prefix reuse through host memory, the model's own reasoning, GLM-4.7 tool calls,
-  structured output, typed decisions, context-lookup drafting, and experts on the GPU, in pinned
-  host memory or in the artifact's files. On an RTX 5090 it prefills a 10,000-token prompt at
-  14,656 tok/s and decodes at 348 tok/s, 315 after 10,000 tokens, against llama.cpp's 8,679, 223
-  and 209 on the same GGUF; on an RTX 3090, with its experts in host memory, at 5,755, 161 and 140
-  against llama.cpp's 2,553, 80 and 77 with four blocks' experts on the CPU
-  ([Flint](docs/flint.md)).
-- **DeepSeek-V4.1-Flash.** DeepSeek's 40-block MoE (384 routed experts, 6 per token) from
-  ISTA-DASLab's GSQ-RCO IQ1_M GGUF, imported block for block, with its Engram table: four-stream
-  hyper-connections, latent attention over a 128-position window and indexer-selected compressed
-  latents with the release's FP8 and FP4 roundings, Engram rows read from the table's file or
-  RAM, up to eight concurrent requests with prefix reuse through host memory, reasoning, DSML
-  tool calls, structured output, typed decisions, images through the release's vision tower, the
-  release's DSpark drafter and context-lookup drafting. Its 106.7 GiB of
-  routed experts stay in pinned host memory or in the artifact's files, read into bounded
-  buffers rather than mapped, and CPU threads compute a share of each decode call's missing host
-  experts. Prompts run block by block in spans of up to 16,384 tokens, so each block's experts
-  cross the bus once per span. On one RTX 4090 with its experts in host memory it decodes at 31.4
-  to 38.9 tok/s and prefills 8,086 tokens at 938 tok/s; on the same host
-  Strata 0.2.6 decodes at 34 to 40 tok/s and prefills at 635 to 690
-  ([DeepSeek-V4.1-Flash](docs/deepseek-v41.md)).
-- **CPU share of host and disk experts.** With Flash-Next, Gemma 4, Flint or native Qwen3.5/3.6
-  MoE experts off the GPU, or DeepSeek-V4.1-Flash's experts in host memory, CPU threads compute a
-  share of each decode call's cache misses from host memory while the GPU copies the rest, bit for
-  bit equal to the GPU's products (`--expert-dma-share auto`). The pool takes `min(physical cores, usable CPUs / 2)` threads by
-  default, where usable CPUs are the affinity mask bounded by a container's CPU quota (15 threads
-  on a 30-CPU quota); `--expert-cpu-threads N` sets another count
-  ([common options](docs/cli.md#common-options)).
-
-</details>
-
-<details>
-<summary><b>Speculative decoding</b> — MTP, DFlash, DFlash2, DSpark, DSpine, n-gram copying and context lookup</summary>
-
-- MTP, DFlash and DFlash2 with 1 to 15 drafts; the artifact's proposal head drafts by default when it
-  stores one. Under MTP and DFlash a sampled request keeps a draft only while it equals the model's
-  own keyed draw, so every emitted token is the model's sample; DFlash2 verifies its proposal
-  distribution by rejection sampling.
-- Gemma 4 drafts with Google's multi-token-prediction assistant (`--spec mtp`, 1 to 7 drafts), four
-  blocks that read the model's own KV cache; its verification rows are bit for bit plain decode rows,
-  so the output is the one plain decoding gives.
-- DeepSeek-V4.1-Flash drafts with the release's DSpark drafter (`--spec dspark`, 1 to 5 drafts kept
-  while its confidence holds): three blocks that read the backbone's last three blocks' streams. Its
-  verification rows are bit for bit plain decode rows. In beamster's STQ encoding, which the
-  published artifact carries (3.58 GiB on the card), it decodes 1.28 to 2.07 times as fast on an
-  RTX PRO 6000; on an RTX 4090, whose expert cache it shrinks, it decodes code and reasoning 1.19
-  and 1.21 times as fast and other requests 0.85 to 1.02 times.
-- A DSpine drafter is an artifact of its own (`--spec dspine --draft-model PATH`): 1 to 15 drafts
-  on Qwen3.5-core models and Qwen3.8-Flash-Next, 1 to 7 on Gemma 4, Flint and DeepSeek-V4.1.
-  Tencent's drafter for Qwen3.8-27B, converted, decodes a code answer 3.08 times and a prose answer
-  1.86 times as fast as plain decoding on an RTX 5090, where DFlash2 reaches 3.29 and 2.05
-  ([measurements](docs/performance.md#dspine-on-qwen38-27b)).
-- Flint, which has no drafter, and DeepSeek-V4.1-Flash without `--spec` draft by context lookup
-  (`--lookup-ngram N`, 1 to 7 drafts): what followed the last N tokens' earlier occurrence (the one
-  the sequence was already copying while it still matches, else the newest), verified in one pass of
-  decode rows.
-- `--adaptive-mtp` picks each round's width from measured draft survival and round cost: an MTP
-  round's, and on Qwen3.5-core models a DFlash, DFlash2 or DSpine round's (`--draft-tokens` or half).
-- N-gram copy drafting beside the neural drafter (on with `--spec`) verifies up to 15 tokens copied
-  from earlier prompt, tool-result or output text ([ngram copy proposals](docs/ngram.md)).
-
-</details>
-
-<details>
-<summary><b>Context and memory</b> — ten KV formats, up to 1,048,576 tokens, a context cache with a disk tier</summary>
-
-- Ten KV formats, from `bf16` to `rk2v4-e8` at 216 bytes per token and KV head; `rk8v4` is the
-  all-round choice, `rk4v4` holds the native 262,144-token window of Qwen3.8-27B on a 24 GB card,
-  and `bf16p` keeps BF16's bits in 784 bytes instead of 1,024
-  ([context and memory](docs/cli.md#context-and-memory)).
-- Up to 1,048,576 tokens of context, four times the native window, with plain RoPE or YaRN
-  (`--rope-yarn`, for Qwen3.5, Qwen3.8-Flash-Next and Gemma 4; Flint's full-attention blocks carry
-  no rotation and DeepSeek-V4.1's compressed blocks the release's own YaRN, so neither takes
-  scaling).
-- A hybrid prefix cache by default, which shares content-addressed KV blocks and sparse state
-  snapshots across requests on the device and in pinned host memory; or a checkpoint catalog
-  (`--use-original-prefix-caching`) with an optional disk tier that survives restarts
-  (`--disk-kv-path`, `--disk-kv-restore`) and endpoint and branch anchors that let an edited or
-  regenerated turn resume where it left the conversation.
-- Precision trades that buy context: `--embedding-q4`, `--lm-head-q6`, `--gdn-state-fp16`
-  ([quality trades](docs/maintainer/quality-trade-experiments.md)).
-- A token embedding kept in mapped host memory (`--embedding-residency host`), which frees its
-  VRAM for context with no change to the output.
-
-</details>
-
-<details>
-<summary><b>Serving</b> — OpenAI, Anthropic and llama.cpp APIs, typed decisions, model suspend, several models behind one server</summary>
-
-- OpenAI Responses and Chat Completions, Anthropic Messages, llama.cpp's `/completion`,
-  `/tokenize`, `/detokenize`, `/apply-template`, `/v1/rerank`, `/metrics`, `/slots` and `/props`,
-  streaming, tool calls, structured output through xgrammar (`--structured-output`), token log
-  probabilities and prompt grafts ([HTTP serving](docs/serving.md)).
-- **Typed decisions.** `/v1/systemone` (TypeSafe's System One API, as llama.cpp, vLLM and Ollama
-  serve it) and `/v1/decisions` (OpenAI's Decisions API) answer choice, yes/no and score questions
-  about a state with the served chat model: one prompt per question, the answer read from the
-  first token's exact label log probabilities, the state prefilled once and every question run
-  after it as a branch of one read; up to 200 questions, 255 options, Runoff's order-independent
-  choices, a conversation as the state, images and video as data URLs (with `--vision`), and a
-  margin by which a client escalates near ties ([typed decisions](docs/serving.md#typed-decisions)).
-- **Model suspend.** `--model-suspend` lets an idle server give its device memory back without
-  exiting and take it again on the next request, retained conversations included. Ternary Bonsai 2
-  27B on an RTX 3090: 7.9 GiB down to 0.3 GiB in 0.33 s, back in 1.1 s
-  ([model suspend](docs/serving.md#model-suspend)).
-- **Several models behind one server.** With `--models-dir` or a llama.cpp-style
-  `--models-preset`, `ninfer-serve` is a router with llama.cpp's model API; with `--model-suspend` a
-  model sleeps instead of unloading: two 27B models on one 24 GB RTX 3090 swap in 1.8 s instead of
-  an 11.6 s cold load ([several models](docs/serving.md#several-models-router)).
-- **Control vectors and direction LoRA adapters.** Qwen3.5-core models load llama.cpp control
-  vectors and the rank-one LoRA adapters that abliteration tools write, such as AtomicChat's for
-  Ternary Bonsai 2 27B; a request sets adapter scales through llama.cpp's `lora` field
-  ([LoRA adapters and control vectors](docs/serving.md#lora-adapters-and-control-vectors)).
-- `GET /stats` and a [monitoring dashboard](tools/monitor/README.md), request logs with rotation,
-  and llama.cpp's WebUI, built into the Linux packages and the Docker images.
-
-</details>
-
-<details>
-<summary><b>Kernels and devices</b> — route profiles per card, pipeline stages, FP8 and NVFP4 tensor-core routes</summary>
-
-- **Device route profiles.** Each card's measured profile picks the kernel route for every
-  operation and width: built in for the cards in [supported GPUs](#supported-gpus), measured once
-  at first start on any other ([device profiles](docs/device-profiles.md)).
-- **Pipeline stages.** `--devices 0,1,...` splits the layers over up to eight GPUs on Linux, each
-  stage owning its weights, KV and state; the cards may differ where the build runs on each, such as
-  RTX 30 with RTX 40 cards on the `86` build ([pipeline stages](docs/maintainer/pipeline-stages.md)).
-  `--tensor-parallel` divides every layer over the devices instead: each holds a share of the GDN
-  heads, of the attention's KV heads with their cache and of the dense FFN rows or MoE experts in
-  any weight format, sized to the card, and reads only those per token
-  ([tensor parallelism](docs/maintainer/pipeline-stages.md#tensor-parallelism)), Qwen3.8-Flash-Next
-  its GDN key heads, attention KV heads and routed experts. Gemma 4, Flint and DeepSeek-V4.1-Flash
-  divide only their routed experts this way.
-- FP8 A8 and NVFP4 W4A4 tensor-core routes on every `120a` build, an FP4 tensor-core prompt kernel
-  for an NVFP4 KV cache, and programmatic dependent launches on Blackwell.
-
-</details>
-
-## Docker
-
-The release pipeline packages two Debian 13 / Linux x64 images from the native Linux archives.
-Each image contains one executable with all NInfer architectures supported by its CUDA variant.
-The image build does not compile NInfer again.
-
-| Image tag | Toolkit | Embedded GPU architectures |
-|---|---|---|
-| `ghcr.io/iamwavecut/ninfer-all:cuda12.9` | CUDA 12.9.2 | `sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89` |
-| `ghcr.io/iamwavecut/ninfer-all:cuda13.4` | CUDA 13.4.3 | `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_120a` |
-
-Choose `cuda12.9` for Volta and `cuda13.4` for Blackwell. Both cover Turing, Ampere and Ada.
-Both support a layer pipeline (`--devices`) across different architectures included in that image.
-The host needs a compatible NVIDIA driver and the
-[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
-Windows archives, Linux archives and Docker images use the same two architecture sets:
-
-![GPU architectures included in NInfer's CUDA 12.9.2 and CUDA 13.4.3 builds](docs/assets/cuda-architectures.svg)
-
-Each archive and image contains all device images inside its outline. These are the project's build targets,
-not the complete list of architectures supported by NVIDIA's Toolkits.
-See the [release process](docs/maintainer/release-process.md) for build and verification status.
-
-<details>
-<summary><b>Commands, volumes and tags</b> — what the container runs</summary>
-
-- **Tags.** `cuda12.9` and `cuda13.4` update after both Linux CUDA builds and both Docker jobs succeed for the
-  current `master`. Windows builds do not block them.
-  Pin a build with `cuda12.9-<commit12>` or `cuda13.4-<commit12>`, where `commit12` is the first
-  12 hexadecimal characters of its commit SHA. Both images must build before either floating tag
-  moves. The pipeline no longer updates `latest` or `multi` tags.
-- **Volumes.** `/models` holds artifacts, `/cache` the device profile measured on first start, and
-  `/grafts/<model>/` optional [prompt grafts](docs/serving.md#prompt-grafts).
-- **Verification.** The new image variants still need a complete build and GPU inference checks.
-  Earlier image tests on RTX 3090 and RTX 5090 do not establish these variants' runtime behavior.
-
-The container's command chooses what runs:
-
-| command | runs |
-|---|---|
-| `serve`, `ninfer`, `perplexity`, `calibrate` `[args]` | that binary with any artifact and flags; `serve` listens on `0.0.0.0:8080` unless its flags or `--config` files give `host` or `port`. The image keeps the [configuration files](docs/cli.md#launch-configuration-files) in `/opt/ninfer/configs`: `docker run -w / ... serve --config /opt/ninfer/configs/<file>.ini` |
-| `run <model> [profile]` (the default: `run qwen38-27b`) | the [launcher profiles](docs/maintainer/launcher-profiles.md) of `scripts/run.sh` for the official `qwen38-27b` and `qwen36-35b-a3b`, with its `NINFER_*` overrides (`-e NINFER_SPEC=mtp`, `-e NINFER_CONTEXT=131072`, ...) |
-| `download <model>` | `scripts/download-model.sh` into `/models`: `qwen38-27b`, `qwen36-27b` or `qwen36-35b-a3b` |
-
-The official Qwen3.8-27B with the measured `tuned` profile, on http://localhost:8080/v1:
-
-```bash
-docker run --rm -v "$PWD/models:/models" ghcr.io/iamwavecut/ninfer-all:cuda13.4 download qwen38-27b
-docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 \
-  -v "$PWD/models:/models" -v ninfer-cache:/cache \
-  ghcr.io/iamwavecut/ninfer-all:cuda13.4 run qwen38-27b
-```
-
-[compose.yaml](compose.yaml) wires the GPU, the port and the volumes for the same:
-`docker compose run --rm ninfer download qwen38-27b`, then `docker compose up -d`.
-`NINFER_CUDA_TAG=cuda12.9 docker compose up -d` selects the Volta-capable image; Compose defaults
-to `cuda13.4`. The published images use their multiarch binary automatically.
-`docker build -t ninfer .` builds a separate Ubuntu image from source (`--build-arg ARCHS=86` for one architecture,
-`--build-arg 'ARCHS=75;86;120a'` for the multi-architecture build).
-
-</details>
-
-## Building
-
-```bash
+export CC=/usr/bin/gcc-13 CXX=/usr/bin/g++-13 CUDAHOSTCXX=/usr/bin/g++-13
 scripts/fetch-media-sources.sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86
-cmake --build build --target ninfer-serve ninfer-calibrate
+cmake -S . -B build-sm70 -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc \
+  -DCMAKE_CUDA_HOST_COMPILER="$CUDAHOSTCXX" \
+  -DCMAKE_CUDA_ARCHITECTURES=70 \
+  -DNINFER_BUILD_APPS=ON
+cmake --build build-sm70 --parallel
 ```
 
-The first command downloads the FFmpeg and dav1d releases that a Linux build compiles in.
+Products: `build-sm70/apps/ninfer`, `ninfer-serve`, `ninfer-perplexity`, `ninfer-calibrate`, `ninfer-ngram-profile`. NCCL is optional: if it is not found, the `NINFER_TP_NCCL` reduce reports unavailable. Note: the `.github/workflows/` files are synced from upstream master for branch parity and are not the build path on this branch — build locally as above. Verified from a clean export of `v100-tp4` (12 cores, `--parallel 8`, CUDA 12.8): configure succeeded and all apps linked in ~42 min (`ninfer-serve --version` reports `nvcc 12.8.93, 70`).
 
-`CMAKE_CUDA_ARCHITECTURES` takes one build from [supported GPUs](#supported-gpus), or a list of them
-for a pipeline across cards of different architectures
-([several architectures](docs/build-linux.md#cards-of-several-architectures-in-one-pipeline)).
+**中文** — 本分支只含源码改动，构建走基线树的指南 [docs/build-linux.md](docs/build-linux.md)。Tesla V100（`sm_70`）构建需要 Linux x86-64、CUDA 12.8 或 12.9（CUDA 13 已不能编译 `sm_70`）、GCC 13、`cmake`、`ninja`、`meson`、`pkg-config`、`nasm`、`zlib1g-dev`、`libcurl4-openssl-dev`，以及用 `scripts/fetch-media-sources.sh` 一次性拉取的 FFmpeg/dav1d 发布归档（SHA-256 固定）。配置与构建同上。产物为 `build-sm70/apps/ninfer`、`ninfer-serve`、`ninfer-perplexity`、`ninfer-calibrate`、`ninfer-ngram-profile`。NCCL 可选：找不到时 `NINFER_TP_NCCL` reduce 会报告不可用。注意：`.github/workflows/` 文件为与上游 master 对齐而同步，不是本分支的构建路径——照上面本地构建。已从 `v100-tp4` 的干净导出实测（12 核、`--parallel 8`、CUDA 12.8）：configure 通过，全部 app 约 42 分钟链接完成（`ninfer-serve --version` 报告 `nvcc 12.8.93, 70`）。
 
-<details>
-<summary><b>Toolchains and options</b> — CUDA versions per target, guides</summary>
+## Measured numbers & calibration / 实测数字与口径
 
-`120a` runs the `mma.sync` compatibility path, which the ternary route needs. CUDA 12.8 or newer builds
-`75`, `80`, `86` and `89`, and `70` needs CUDA 12.8 or 12.9. A `120a` build needs CUDA 13.1 or newer except
-13.2.0 and 13.2.1: those releases, 12.8 and 12.9 miscompile sm_120a kernels, and configure refuses them
-([CUDA toolkits](docs/build-linux.md#cuda-toolkits)). The [Linux](docs/build-linux.md)
-and [Windows](docs/build-windows.md) guides cover dependencies, the opt-in build options and the
-launcher scripts; [tests](tests/README.md) and [benchmarks](bench/README.md) have their own guides.
+Engine-line measurements on the 4×V100 deployment host — these come with their own harnesses (nsys traces, sha-verified byte-identity A/B, fresh-boot pairing) and are **not** per-commit claims nor reproducible from this repository alone:
 
-</details>
+部署机（4×V100）上的引擎线实测——各有自己的 harness（nsys trace、sha 逐字节一致 A/B、fresh-boot 配对），**不是**逐提交声明，也不能仅凭本仓库复现：
 
-## License
+| Measurement | Result | Calibration |
+|---|---|---|
+| exact-q top-k (candidate merge) | 0.444 → 0.283 ms/round | nsys, three consistent runs; grid 4096-thread → 256/split=80 + block-wide argmax k-way merge, registers 51 → 32 |
+| TP gather (peer path) | 95.5 → 163.8 GB/s | flat kernel swap; sha byte-identical outputs, 12-question soak, 130k cold prefill −1.1 s (52.27 → 51.13/51.41) |
+| Wide-decode combined build (deployed) | e2e −2.48% | byte-identical output; Arm-W + cache-observation schema 30, 2026-11-26 |
+| Arithmetic-neutral knobs (measured, pending/promoted per arm) | `NINFER_QPN_DOWN_UNROLL2=1`: down −6.6%; `NINFER_TP4_QPN_STREAM=0`: o_proj −17.5% / down −8.1% | per-op trace attribution; the "gate_up gap" was disproved as a dtype artifact (`__half` 717 GB/s at the read ceiling vs a `__nv_bfloat16` bench arm) |
 
-Apache-2.0, as upstream. The Bonsai artifact's weights come from PrismML, ProCreations and Qwen,
-all Apache-2.0; its card lists the notices. The Qwen3.8-Flash-Next artifacts carry the Qwen
-Community License 1.0 of their model.
+Re-measure under your own contract before adopting any number here. 采纳本表任何数字前，先按你自己的方法合同复测。
+
+Full records, platform breakdown and the negative/corrected results: [docs/v100-tp4/measurements.md](docs/v100-tp4/measurements.md). 完整记录、平台分解与负结果/更正见 [docs/v100-tp4/measurements.md](docs/v100-tp4/measurements.md)。
+
+## License / 许可
+
+Apache-2.0, same as upstream; `LICENSE` and `CONTRIBUTORS.md` are unchanged from the baseline tree. Contributions on this branch are made under the same license.
+
+Apache-2.0，与上游一致；`LICENSE` 与 `CONTRIBUTORS.md` 相对基线树未改动。本分支上的贡献以同一许可作出。
