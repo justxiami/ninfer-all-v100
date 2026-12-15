@@ -183,8 +183,13 @@ def test_release_folder_converts_to_one_artifact(release, tmp_path):
         assert torch.equal(_stored(artifact, "text/layers/1/attention/gate"), bf16(both[:, 1]))
         taps = tensors[f"{text}0.linear_attn.conv1d.weight"][:, 0].T
         assert torch.equal(_stored(artifact, "text/layers/0/gdn/convolution"), bf16(taps))
-        norm = tensors[f"{text}0.input_layernorm.weight"]
-        assert torch.equal(_stored(artifact, "text/layers/0/input_norm"), norm)
+        # The release keeps these norms zero-centred; the gated one it multiplies by as stored.
+        for name, tensor in (("0/input_norm", "0.input_layernorm"),
+                             ("1/attention/key_norm", "1.self_attn.k_norm")):
+            assert torch.equal(_stored(artifact, f"text/layers/{name}"),
+                               1 + tensors[f"{text}{tensor}.weight"])
+        assert torch.equal(_stored(artifact, "text/layers/0/gdn/norm"),
+                           tensors[f"{text}0.linear_attn.norm.weight"])
         # The projections one kernel computes lie in one object, in its row order.
         for names in (("0/gdn/qkv", "0/gdn/z"), ("0/gdn/a", "0/gdn/b"),
                       tuple(f"1/attention/{r}" for r in ("query", "gate", "key", "value"))):

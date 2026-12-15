@@ -220,10 +220,17 @@ def build_model(root: Path, store: SafetensorsSource, statistics: SafetensorsSou
         add(name, tensor + ".weight", (rows, columns), fmt, source_shape)
         add(name + "_bias", tensor + ".bias", (rows,), "fp32")
 
+    def scale(name, tensor, width):
+        """The factor a zero-centred norm multiplies by: 1 + w, in FP32 as the release adds it."""
+        source = tensor_source(store, tensor, (width,))
+        add(name, LogicalSource(
+            (width,), f"1 + {source.label}",
+            lambda begin, end: 1.0 + source.values(begin, end).float()), (width,), "fp32")
+
     h, inner = text["hidden_size"], text["intermediate_size"]
     language = _VLM + "language_model."
     add("text/token_embedding", language + "embed_tokens.weight", (text["vocab_size"], h))
-    add("text/final_norm", language + "norm.weight", (h,), "fp32")
+    scale("text/final_norm", language + "norm.weight", h)
     heads, kv_heads, d = (text["num_attention_heads"], text["num_key_value_heads"],
                           text["head_dim"])
     keys, gdn_values, gd = (text["linear_num_key_heads"], text["linear_num_value_heads"],
@@ -231,8 +238,8 @@ def build_model(root: Path, store: SafetensorsSource, statistics: SafetensorsSou
     qkv = (2 * keys + gdn_values) * gd
     for i, kind in enumerate(text["layer_types"]):
         s, p = f"{language}layers.{i}.", f"text/layers/{i}/"
-        add(p + "input_norm", s + "input_layernorm.weight", (h,), "fp32")
-        add(p + "mlp_norm", s + "post_attention_layernorm.weight", (h,), "fp32")
+        scale(p + "input_norm", s + "input_layernorm.weight", h)
+        scale(p + "mlp_norm", s + "post_attention_layernorm.weight", h)
         if kind == "linear_attention":
             g, a = p + "gdn/", s + "linear_attn."
             add(g + "qkv", a + "in_proj_qkv.weight", (qkv, h))
@@ -259,8 +266,8 @@ def build_model(root: Path, store: SafetensorsSource, statistics: SafetensorsSou
                     (heads * d, h))
             add(g + "key", a + "k_proj.weight", (kv_heads * d, h))
             add(g + "value", a + "v_proj.weight", (kv_heads * d, h))
-            add(g + "query_norm", a + "q_norm.weight", (d,), "fp32")
-            add(g + "key_norm", a + "k_norm.weight", (d,), "fp32")
+            scale(g + "query_norm", a + "q_norm.weight", d)
+            scale(g + "key_norm", a + "k_norm.weight", d)
             add(g + "output", a + "o_proj.weight", (h, heads * d))
         add(p + "mlp/gate_up", interleaved_rows(
             tensor_source(store, s + "mlp.gate_proj.weight", (inner, h)),

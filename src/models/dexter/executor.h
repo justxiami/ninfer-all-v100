@@ -65,6 +65,8 @@ struct StepStats {
     int tokens   = 0; // of the prefix
     int computed = 0; // of them, run by this step
     int patches  = 0; // of the images, run by this step
+    std::array<float, geometry::kGestures> gesture{}; // the heads' numbers before the readout
+    std::array<float, geometry::kStatuses> status{};
 };
 
 class Executor {

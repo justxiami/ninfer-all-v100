@@ -626,7 +626,8 @@ StepReadout Executor::step(SessionCache& s, const HistoryWindow& window,
     if (stats) {
         *stats = {tokens, live,
                   (new_screen ? capture.screen_patches() : 0) +
-                      (new_fovea ? capture.fovea_patches() : 0)};
+                      (new_fovea ? capture.fovea_patches() : 0),
+                  heads.gesture, heads.status};
     }
     auto out  = read_step(heads, layout.patches, cursor[2] > 0, capture.width(), capture.height(),
                           policy);

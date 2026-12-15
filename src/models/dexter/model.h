@@ -4,7 +4,7 @@
 #include "core/device.h"
 #include "models/dexter/config.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
-#include "ninfer/types.h"
+#include "ninfer/startup.h"
 
 #include <cuda_bf16.h>
 
